@@ -192,6 +192,8 @@ struct z1_charger {
 	struct regmap *regmap;
 	struct power_supply *psy;
 	struct iio_channel *chan_vcdt;
+	struct iio_channel *chan_batsns;
+	struct notifier_block battery_nb;
 	struct power_supply *bat_psy;	/* "battery", for the temp gate */
 	struct delayed_work poll_work;
 	bool online;
@@ -199,6 +201,7 @@ struct z1_charger {
 	bool charging;			/* charge enable bits applied */
 	bool disable_pending;		/* stop/cleanup must complete before enabling */
 	bool stopping;			/* remove/shutdown: never enable again */
+	bool ready;			/* inherited charge state has been handled */
 	bool uncal_warned;		/* TEMP gate: uncalibrated warning shown */
 	/* serialize regmap access from irq thread + poll work */
 	struct mutex lock;
@@ -224,6 +227,7 @@ static int z1_charger_read_online(struct z1_charger *chg, bool *online)
 
 static bool z1_charger_update(struct z1_charger *chg)
 {
+	bool was_charging = chg->charging;
 	bool online;
 	int ret;
 
@@ -250,31 +254,53 @@ static bool z1_charger_update(struct z1_charger *chg)
 		return !online;
 	}
 
+	if (was_charging != chg->charging)
+		power_supply_changed(chg->psy);
 	return false;
 }
 
-/* Capture one sample after the unplug edge and charger handling. The
- * AUXADC conversion may sleep, so callers release the charger lock first.
- */
-static void z1_charger_log_unplug(struct z1_charger *chg)
+/* This path also works before the battery power_supply has registered. */
+static int z1_charger_read_batsns_uv(struct z1_charger *chg, int *uv)
 {
-	union power_supply_propval voltage = {};
+	union power_supply_propval voltage;
 	struct power_supply *battery;
-	unsigned int status = 0;
-	int status_ret, voltage_ret = -ENODEV;
+	int ret = -ENODEV, mv;
 
-	status_ret = regmap_read(chg->regmap, MT6323_CHRSTATUS, &status);
 	battery = power_supply_get_by_name(Z1_BATTERY_PSY_NAME);
 	if (battery) {
-		voltage_ret = power_supply_get_property(battery,
-						       POWER_SUPPLY_PROP_VOLTAGE_NOW,
-						       &voltage);
+		ret = power_supply_get_property(battery,
+					       POWER_SUPPLY_PROP_VOLTAGE_NOW,
+					       &voltage);
 		power_supply_put(battery);
+		if (!ret) {
+			*uv = voltage.intval;
+			return 0;
+		}
 	}
+	if (!chg->chan_batsns)
+		return ret;
+	ret = iio_read_channel_processed(chg->chan_batsns, &mv);
+	if (!ret)
+		*uv = mv * 1000;
+	return ret;
+}
 
-	dev_info(chg->dev,
-		 "USB removal snapshot: CHRSTATUS=0x%04x (ret=%d), BATSNS=%d uV (ret=%d)\n",
-		 status, status_ret, voltage.intval, voltage_ret);
+/* AUXADC may sleep: callers release the charger lock before sampling. */
+static void z1_charger_log_unplug(struct z1_charger *chg)
+{
+	unsigned int status = 0;
+	int status_ret, voltage_ret, voltage_uv = 0;
+
+	status_ret = regmap_read(chg->regmap, MT6323_CHRSTATUS, &status);
+	voltage_ret = z1_charger_read_batsns_uv(chg, &voltage_uv);
+	if (voltage_ret)
+		dev_info(chg->dev,
+			 "USB removal snapshot: CHRSTATUS=0x%04x (ret=%d), BATSNS unavailable (ret=%d)\n",
+			 status, status_ret, voltage_ret);
+	else
+		dev_info(chg->dev,
+			 "USB removal snapshot: CHRSTATUS=0x%04x (ret=%d), BATSNS=%d uV\n",
+			 status, status_ret, voltage_uv);
 }
 
 static int z1_charger_read_vcdt_mv(struct z1_charger *chg, int *mv)
@@ -650,10 +676,26 @@ static int z1_charger_get_property(struct power_supply *psy,
 {
 	struct z1_charger *chg = power_supply_get_drvdata(psy);
 	bool online = chg->online;
+	unsigned int c0;
 	int mv;
 	int ret;
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_STATUS:
+		mutex_lock(&chg->lock);
+		ret = regmap_read(chg->regmap, MT6323_CHR_CON0, &c0);
+		if (!ret) {
+			if (!(c0 & BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT)))
+				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+			else if (chg->charging && !chg->disable_pending &&
+				 (c0 & (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) ==
+				 (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN))
+				val->intval = POWER_SUPPLY_STATUS_CHARGING;
+			else
+				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		}
+		mutex_unlock(&chg->lock);
+		return ret;
 	case POWER_SUPPLY_PROP_PRESENT:
 	case POWER_SUPPLY_PROP_ONLINE:
 		/* Read the live bit, fall back to the cached state on error
@@ -687,6 +729,7 @@ static int z1_charger_get_property(struct power_supply *psy,
 }
 
 static const enum power_supply_property z1_charger_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
@@ -729,6 +772,33 @@ static irqreturn_t z1_charger_irq_thread(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/* A deferred battery probe must not cost a full 2 s before the first
+ * temperature-gated charge attempt. Ignore subsequent battery updates once
+ * acquired: USB->battery->USB notification feedback would starve the WDT work.
+ */
+static int z1_charger_battery_event(struct notifier_block *nb,
+				    unsigned long event, void *data)
+{
+	struct z1_charger *chg = container_of(nb, struct z1_charger, battery_nb);
+	struct power_supply *psy = data;
+
+	if (event != PSY_EVENT_PROP_CHANGED ||
+	    strcmp(psy->desc->name, Z1_BATTERY_PSY_NAME))
+		return NOTIFY_DONE;
+	mutex_lock(&chg->lock);
+	if (chg->ready && !chg->stopping && !chg->bat_psy)
+		mod_delayed_work(system_wq, &chg->poll_work, 0);
+	mutex_unlock(&chg->lock);
+	return NOTIFY_OK;
+}
+
+static void z1_charger_unregister_notifier(void *data)
+{
+	struct z1_charger *chg = data;
+
+	power_supply_unreg_notifier(&chg->battery_nb);
+}
+
 static int z1_charger_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -766,6 +836,16 @@ static int z1_charger_probe(struct platform_device *pdev)
 		chg->have_vcdt = true;
 	}
 
+	/* Optional on older DTs; direct BATSNS keeps unplug diagnostics valid
+	 * even if adc-battery has not registered (or is being removed). */
+	chg->chan_batsns = devm_iio_channel_get(dev, "batsns");
+	if (IS_ERR(chg->chan_batsns)) {
+		ret = PTR_ERR(chg->chan_batsns);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		chg->chan_batsns = NULL;
+	}
+
 	/* Give the registered psy the DT identity used by power-supplies. */
 	cfg.fwnode = dev_fwnode(dev);
 	cfg.drv_data = chg;
@@ -779,6 +859,14 @@ static int z1_charger_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "failed to alloc poll work\n");
+
+	chg->battery_nb.notifier_call = z1_charger_battery_event;
+	ret = power_supply_reg_notifier(&chg->battery_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, z1_charger_unregister_notifier, chg);
+	if (ret)
+		return ret;
 
 	/* From here probe always succeeds: pending cleanup has a live worker.
 	 * Treat inherited LK state as unknown, even if diagnostics cannot read it.
@@ -824,8 +912,11 @@ static int z1_charger_probe(struct platform_device *pdev)
 	} else {
 		dev_warn(dev, "no CHRDET irq in DT, polling only\n");
 	}
-	schedule_delayed_work(&chg->poll_work,
-			      msecs_to_jiffies(Z1_CHARGER_POLL_MS));
+	/* Resolve charge policy immediately; ONLINE remains the live cable bit. */
+	mutex_lock(&chg->lock);
+	chg->ready = true;
+	mutex_unlock(&chg->lock);
+	schedule_delayed_work(&chg->poll_work, 0);
 
 	return 0;
 }

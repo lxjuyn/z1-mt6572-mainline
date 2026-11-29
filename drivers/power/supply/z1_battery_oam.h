@@ -37,6 +37,8 @@ struct z1_oam_state {
 	int i1, i2;
 	/* Integrated discharge since initialization, in 0.1 mAh. */
 	int car1, car2;
+	/* Signed residual charge in 0.1 mA seconds, magnitude below 3600. */
+	int car1_remainder, car2_remainder;
 	unsigned int sweeps;
 	bool initialized;
 };
@@ -153,16 +155,27 @@ static inline bool z1_oam_init(struct z1_oam_state *state,
 				    z1_oam_by_voltage(profile, ocv_mv, false));
 }
 
-static inline int z1_oam_accumulate(int car, int current_deci_ma, unsigned int elapsed_s)
+static inline int z1_oam_accumulate(int car, int current_deci_ma,
+				   unsigned int elapsed_s, int *remainder)
 {
-	long long sum = car + z1_oam_div((long long)current_deci_ma * elapsed_s, 3600);
+	long long charge = (long long)current_deci_ma * elapsed_s + *remainder;
+	long long increment = z1_oam_div(charge, 3600);
+	long long sum = car + increment;
 
-	/* Stock truncates the increment on each sweep, in either direction. */
-	if (sum > INT_MAX)
+	/*
+	 * Preserve sub-unit charge instead of losing all current below 36 mA
+	 * at a ten-second sweep. Signed division also preserves reversals.
+	 */
+	if (sum > INT_MAX) {
+		*remainder = 0;
 		return INT_MAX;
-	if (sum < INT_MIN)
+	}
+	if (sum < INT_MIN) {
+		*remainder = 0;
 		return INT_MIN;
+	}
 
+	*remainder = charge - increment * 3600;
 	return sum;
 }
 
@@ -203,7 +216,6 @@ static inline bool z1_oam_update(struct z1_oam_state *state,
 {
 	struct z1_oam_state next = *state;
 	long long i1;
-	bool charging;
 
 	if (!state->initialized || !z1_oam_valid_mv(vbat_mv) ||
 	    !elapsed_s || elapsed_s > Z1_OAM_MAX_ELAPSED_S)
@@ -216,8 +228,10 @@ static inline bool z1_oam_update(struct z1_oam_state *state,
 
 	next.i1 = i1;
 	next.i2 = (next.ocv2_mv - vbat_mv) * 10000 / next.r2_mohms;
-	next.car1 = z1_oam_accumulate(next.car1, next.i1, elapsed_s);
-	next.car2 = z1_oam_accumulate(next.car2, next.i2, elapsed_s);
+	next.car1 = z1_oam_accumulate(next.car1, next.i1, elapsed_s,
+				      &next.car1_remainder);
+	next.car2 = z1_oam_accumulate(next.car2, next.i2, elapsed_s,
+				      &next.car2_remainder);
 	next.d1 = z1_oam_dod_from_car(next.d0, next.car1);
 	next.d2 = z1_oam_dod_from_car(next.d0, next.car2);
 
@@ -229,10 +243,13 @@ static inline bool z1_oam_update(struct z1_oam_state *state,
 
 	if (++next.sweeps == Z1_OAM_D5_SWEEPS) {
 		next.sweeps = 0;
-		charging = next.i1 < 0 || next.i2 < 0;
-		if (charging && next.d3 < next.d5)
+		/*
+		 * Inferred current reaches zero or changes sign through rounding at
+		 * equilibrium. It cannot veto convergence to the compensated DOD.
+		 */
+		if (next.d3 < next.d5)
 			next.d5--;
-		else if (!charging && next.d3 > next.d5)
+		else if (next.d3 > next.d5)
 			next.d5++;
 	}
 

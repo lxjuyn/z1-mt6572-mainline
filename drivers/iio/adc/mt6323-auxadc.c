@@ -162,6 +162,29 @@ static int mt6323_auxadc_read(struct mt6323_auxadc *auxadc,
 	return 0;
 }
 
+/* ADC8 is the PCHR wakeup latch, not a fresh terminal-voltage conversion. */
+static int mt6323_auxadc_read_boot_ocv(struct mt6323_auxadc *auxadc,
+				     unsigned int address, int *val)
+{
+	unsigned int raw;
+	int ret, mv;
+
+	scoped_guard(mutex, &auxadc->lock) {
+		ret = regmap_read(auxadc->regmap, address, &raw);
+		if (ret)
+			return ret;
+	}
+
+	/* Stock Z1 scaling and board correction; never request a new ADC8 sample. */
+	mv = (FIELD_GET(AUXADC_DATA_MASK, raw) * 7200 >> 15) + 8;
+	/* Reject empty/reset/saturated latches and impossible single-cell values. */
+	if (mv < 2500 || mv > 4450)
+		return -ENODATA;
+
+	*val = mv;
+	return IIO_VAL_INT;
+}
+
 static int mt6323_auxadc_read_raw(struct iio_dev *indio_dev,
 				  const struct iio_chan_spec *chan,
 				  int *val, int *val2, long mask)
@@ -173,12 +196,7 @@ static int mt6323_auxadc_read_raw(struct iio_dev *indio_dev,
 	case IIO_CHAN_INFO_PROCESSED:
 		if (chan->channel != MT6323_AUXADC_BOOT_OCV)
 			return -EINVAL;
-		/* Stock Z1 reads the latched PCHR wakeup sample without a new ADC request. */
-		ret = regmap_read(auxadc->regmap, chan->address, val);
-		if (ret)
-			return ret;
-		*val = (FIELD_GET(AUXADC_DATA_MASK, *val) * 7200 >> 15) + 8;
-		return IIO_VAL_INT;
+		return mt6323_auxadc_read_boot_ocv(auxadc, chan->address, val);
 	case IIO_CHAN_INFO_SCALE:
 		if (chan->channel == MT6323_AUXADC_ISENSE ||
 		    chan->channel == MT6323_AUXADC_BATSNS)

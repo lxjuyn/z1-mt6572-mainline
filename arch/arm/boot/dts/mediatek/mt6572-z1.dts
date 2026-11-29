@@ -332,21 +332,18 @@
 	 * Battery monitoring: static pack characteristics + ADC-backed meter.
 	 *
 	 * battery (simple-battery) holds only the static Z1 pack data.  The
-	 * values below are a generic Li-ion 3.7 V / ~2000 mAh placeholder --
-	 * TBC against the real Z1 battery on first physical measurement.
+	 * gauge capacity below matches the extracted factory 25 C Qmax.
+	 * It is a model parameter, not a measurement of pack ageing.
 	 *
-	 * adc_battery (adc-battery) reads two MT6323 AUXADC channels via
+	 * adc_battery reads MT6323 AUXADC channels via
 	 * &mt6323_adc (mediatek,mt6323-auxadc, a child of &pmic):
 	 *   - BATSNS (channel 7)  -> "voltage"     (battery terminal voltage)
 	 *   - BAT_TEMP (channel 2) -> "temperature" (battery temperature)
 	 *
-	 * Keep status="disabled" until the kernel is built with:
-	 *   CONFIG_POWER_SUPPLY=y          (currently not set)
-	 *   CONFIG_GENERIC_ADC_BATTERY=y   (adc-battery driver, not set)
-	 *   CONFIG_MEDIATEK_MT6323_AUXADC=y (IIO auxadc channels, not set)
-	 * Only CONFIG_IIO=y is enabled in the current Z1 .config; without
-	 * MEDIATEK_MT6323_AUXADC there are no IIO channels for adc-battery
-	 * to consume, so leave this disabled until those three are on.
+	 * Requires CONFIG_POWER_SUPPLY=y.
+	 * The Z1 OAM binding below selects the extracted factory voltage model.
+	 * Enable GENERIC_ADC_BATTERY and MEDIATEK_MT6323_AUXADC together.
+	 * BOOT_OCV is the PCHR wakeup latch, distinct from live BATSNS.
 	 */
 	/*
 	 * battery_data (simple-battery): static pack characteristics.
@@ -357,7 +354,7 @@
 	 */
 	battery_data: battery_data {
 		compatible = "simple-battery";
-		charge-full-design-microamp-hours = <2000000>; /* TBC: Z1 pack */
+		charge-full-design-microamp-hours = <800000>; /* stock 25 C gauge Qmax */
 		voltage-max-design-microvolt = <4200000>;
 		voltage-min-design-microvolt = <3300000>;
 		status = "okay";
@@ -365,19 +362,20 @@
 
 	/* The meter owns the "battery" name for the Android health HAL. */
 	adc_battery: battery {
-		compatible = "adc-battery";
+		compatible = "jbo,z1-adc-battery", "adc-battery";
 		io-channels = <&mt6323_adc MT6323_AUXADC_BATSNS>,
-			      <&mt6323_adc MT6323_AUXADC_BAT_TEMP>;
-		io-channel-names = "voltage", "temperature";
+			      <&mt6323_adc MT6323_AUXADC_BAT_TEMP>,
+			      <&mt6323_adc MT6323_AUXADC_BOOT_OCV>;
+		io-channel-names = "voltage", "temperature", "boot-ocv";
 		nvmem-cells = <&z1_rtc_fg>;
 		nvmem-cell-names = "rtc-fg";
 		monitored-battery = <&battery_data>;
 		/* The charger registers cfg.fwnode so supply lookup can match it. */
 		power-supplies = <&z1_charger>;
 		/*
-		 * Generic Li-ion open-circuit discharge curve (uV, %),
-		 * voltage descending. TBC against the real Z1 pack; adjust
-		 * after first on-device voltage/percentage comparison.
+		 * Legacy adc-battery fallback curve (uV, %),
+		 * voltage descending. The Z1 OAM binding uses the stock profile
+		 * in z1_battery_profile.h instead of this fallback curve.
 		 */
 		voltage-capacity-table = <
 			4200000 100
@@ -490,8 +488,9 @@
 	 */
 	z1_charger: usb-charger {
 		compatible = "z1,mt6323-charger";
-		io-channels = <&mt6323_adc MT6323_AUXADC_VCDT>;
-		io-channel-names = "vcdt";
+		io-channels = <&mt6323_adc MT6323_AUXADC_VCDT>,
+			      <&mt6323_adc MT6323_AUXADC_BATSNS>;
+		io-channel-names = "vcdt", "batsns";
 		interrupt-parent = <&pmic>;
 		interrupts = <10 IRQ_TYPE_LEVEL_HIGH>;	/* MT6323_IRQ_STATUS_CHRDET */
 		status = "okay";

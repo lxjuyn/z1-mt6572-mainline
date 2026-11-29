@@ -61,7 +61,7 @@ static int mt6323_rtc_fg_read(void *priv, unsigned int offset, void *val,
 		return ret;
 
 	soc = FIELD_GET(MT6323_RTC_FG_MASK, data);
-	if (soc > MT6323_RTC_FG_MAX)
+	if (!soc || soc > MT6323_RTC_FG_MAX)
 		return -ENODATA;
 
 	*(u8 *)val = soc;
@@ -81,7 +81,7 @@ static int mt6323_rtc_fg_write(void *priv, unsigned int offset, void *val,
 		return -EINVAL;
 
 	soc = *(u8 *)val;
-	if (soc > MT6323_RTC_FG_MAX)
+	if (!soc || soc > MT6323_RTC_FG_MAX)
 		return -EINVAL;
 
 	mutex_lock(&rtc->lock);
