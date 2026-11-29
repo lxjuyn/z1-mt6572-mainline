@@ -1314,6 +1314,7 @@ static void msdc_start_data(struct msdc_host *host, struct mmc_command *cmd,
 		struct mmc_data *data)
 {
 	bool read;
+	unsigned long flags;
 
 	WARN_ON(host->data);
 	host->data = data;
@@ -1321,8 +1322,11 @@ static void msdc_start_data(struct msdc_host *host, struct mmc_command *cmd,
 
 	mod_delayed_work(system_percpu_wq, &host->req_timeout, DAT_TIMEOUT);
 	msdc_dma_setup(host, &host->dma, data);
+	/* Serialize INTEN read/modify/write against SDIO IRQ masking. */
+	spin_lock_irqsave(&host->lock, flags);
 	sdr_set_bits(host->base + MSDC_INTEN, data_ints_mask);
 	sdr_set_field(host->base + MSDC_DMA_CTRL, MSDC_DMA_CTRL_START, 1);
+	spin_unlock_irqrestore(&host->lock, flags);
 	dev_dbg(host->dev, "DMA start\n");
 	dev_dbg(host->dev, "%s: cmd=%d DMA data: %d blocks; read=%d\n",
 			__func__, cmd->opcode, data->blocks, read);
@@ -1705,28 +1709,43 @@ static void msdc_data_xfer_next(struct msdc_host *host, struct mmc_request *mrq)
 		msdc_request_done(host, mrq);
 }
 
+static bool msdc_is_mt6572_emmc(struct msdc_host *host)
+{
+	struct mmc_host *mmc = mmc_from_priv(host);
+
+	return host->dev_comp == &mt6572_compat &&
+	       (mmc->caps & MMC_CAP_NONREMOVABLE) &&
+	       (mmc->caps2 & MMC_CAP2_NO_SDIO);
+}
+
 static void msdc_data_xfer_done(struct msdc_host *host, u32 events,
 				struct mmc_request *mrq, struct mmc_data *data)
 {
 	struct mmc_command *stop;
 	unsigned long flags;
-	bool done;
-	unsigned int check_data = events &
-	    (MSDC_INT_XFER_COMPL | MSDC_INT_DATCRCERR | MSDC_INT_DATTMO
-	     | MSDC_INT_DMA_BDCSERR | MSDC_INT_DMA_GPDCSERR
-	     | MSDC_INT_DMA_PROTECT);
+	bool mt6572_emmc = msdc_is_mt6572_emmc(host);
+	bool dma_timeout;
+	const u32 dma_errors = MSDC_INT_DMA_BDCSERR | MSDC_INT_DMA_GPDCSERR |
+			       MSDC_INT_DMA_PROTECT;
+	const u32 data_errors = MSDC_INT_DATCRCERR | MSDC_INT_DATTMO | dma_errors;
+	const u32 completion_events = MSDC_INT_XFER_COMPL | data_errors;
+	bool check_data = events & completion_events;
 	u32 val;
 	int ret;
 
 	spin_lock_irqsave(&host->lock, flags);
-	done = !host->data;
-	if (check_data)
-		host->data = NULL;
-	spin_unlock_irqrestore(&host->lock, flags);
-
-	if (done)
+	if (host->data != data || host->mrq != mrq) {
+		spin_unlock_irqrestore(&host->lock, flags);
 		return;
+	}
 	stop = data->stop;
+	if (check_data || (stop && stop->error)) {
+		host->data = NULL;
+		/* Leave late errors latched until DMA is idle. */
+		if (mt6572_emmc)
+			sdr_clr_bits(host->base + MSDC_INTEN, data_ints_mask);
+	}
+	spin_unlock_irqrestore(&host->lock, flags);
 
 	if (check_data || (stop && stop->error)) {
 		dev_dbg(host->dev, "DMA status: 0x%8X\n",
@@ -1736,6 +1755,7 @@ static void msdc_data_xfer_done(struct msdc_host *host, u32 events,
 
 		ret = readl_poll_timeout_atomic(host->base + MSDC_DMA_CTRL, val,
 						!(val & MSDC_DMA_CTRL_STOP), 1, 20000);
+		dma_timeout = ret != 0;
 		if (ret)
 			dev_dbg(host->dev, "DMA stop timed out\n");
 
@@ -1743,11 +1763,20 @@ static void msdc_data_xfer_done(struct msdc_host *host, u32 events,
 						!(val & MSDC_DMA_CFG_STS), 1, 20000);
 		if (ret)
 			dev_dbg(host->dev, "DMA inactive timed out\n");
+		dma_timeout |= ret != 0;
 
-		sdr_clr_bits(host->base + MSDC_INTEN, data_ints_mask);
+		if (mt6572_emmc) {
+			val = readl(host->base + MSDC_INT) & completion_events;
+			writel(val, host->base + MSDC_INT);
+			events |= val;
+		} else {
+			sdr_clr_bits(host->base + MSDC_INTEN, data_ints_mask);
+		}
 		dev_dbg(host->dev, "DMA stop\n");
 
-		if ((events & MSDC_INT_XFER_COMPL) && (!stop || !stop->error)) {
+		if ((events & MSDC_INT_XFER_COMPL) && (!stop || !stop->error) &&
+		    (!mt6572_emmc || (!(events & data_errors) && !dma_timeout &&
+				     !data->error))) {
 			data->bytes_xfered = data->blocks * data->blksz;
 		} else {
 			dev_dbg(host->dev, "interrupt events: %x\n", events);
@@ -1755,10 +1784,19 @@ static void msdc_data_xfer_done(struct msdc_host *host, u32 events,
 			host->error |= REQ_DAT_ERR;
 			data->bytes_xfered = 0;
 
-			if (events & MSDC_INT_DATTMO)
+			if ((events & MSDC_INT_DATTMO) || (mt6572_emmc && dma_timeout))
 				data->error = -ETIMEDOUT;
+			else if (mt6572_emmc && (events & dma_errors))
+				data->error = -EIO;
 			else if (events & MSDC_INT_DATCRCERR)
 				data->error = -EILSEQ;
+			else if (!data->error && stop && stop->error)
+				/* A failed stop must not look like a successful short I/O. */
+				data->error = stop->error;
+			if (mt6572_emmc)
+				dev_warn_ratelimited(host->dev,
+					"eMMC data transfer failed: cmd=%u events=%#x dma_timeout=%u error=%d\n",
+					mrq->cmd->opcode, events, dma_timeout, data->error);
 
 			dev_dbg(host->dev, "%s: cmd=%d; blocks=%d",
 				__func__, mrq->cmd->opcode, data->blocks);
@@ -3918,9 +3956,7 @@ static int msdc_drv_probe(struct platform_device *pdev)
 		mmc->max_seg_size = 64 * 1024;
 		/* Reduce CIT to 0x40 that corresponds to 2.35us */
 		msdc_cqe_cit_cal(host, 2350);
-	} else if (z1_disable_emmc_hsq && host->dev_comp == &mt6572_compat &&
-		   (mmc->caps & MMC_CAP_NONREMOVABLE) &&
-		   (mmc->caps2 & MMC_CAP2_NO_SDIO)) {
+	} else if (z1_disable_emmc_hsq && msdc_is_mt6572_emmc(host)) {
 		dev_info(host->dev, "Z1 diagnostic: eMMC Host Software Queue disabled\n");
 	} else if (mmc->caps2 & MMC_CAP2_NO_SDIO) {
 		/* Use HSQ on eMMC/SD (but not on SDIO) if HW CQE not supported */
