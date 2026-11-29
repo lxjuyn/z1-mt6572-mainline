@@ -53,17 +53,14 @@
 #define MT6323_TOP_CKCON1_SET	0x0128
 #define PMIC_CKCON1_AUD_BITS	GENMASK(13, 12)
 
-/*
- * Output gain lives in the ZCD (zero-cross-detect) block. Each register packs
- * the L channel at [4:0] and R at [11:7]; the 5-bit field encodes +8dB (0) ..
- * 0dB (8) .. -10dB (18) .. -40dB (0x1f), -1dB per step (same layout as mt6358).
+/* MT6323 HP PGA: 0 = -14 dB, 7 = 0 dB, in 2 dB steps.
+ * Unlike later MT63xx parts this PMIC has no ZCD_CON1/2 gain block.
+ * Only the PGA bits may change; AUDTOP_CON5 low bits (0x0014) are bias.
  */
-#define ZCD_CON1		0x0802		/* lineout L/R gain */
-#define ZCD_CON2		0x0804		/* headphone L/R gain */
-#define ZCD_GAIN_0DB		8
-#define ZCD_GAIN_N10DB		18
-#define ZCD_GAIN_CTL_MAX	0x12		/* control range = +8dB .. -10dB */
-#define ZCD_GAIN_REG(g)		(((g) << 7) | (g))
+#define AUDTOP_CON5_HP_GAIN_MASK 0x7700
+#define Z1_HP_GAIN_HEADSET       0x2200
+#define Z1_HP_GAIN_STOCK         0x5500
+#define Z1_HP_GAIN_BOOST         0x7700
 
 /*
  * Uplink (MIC capture) path, from the stock mt6572 audio HAL record flow:
@@ -107,6 +104,7 @@ struct mt6323_codec_priv {
 	bool mic_pwr;			/* MIC UL analog currently powered */
 	bool z1_hp_active;
 	bool z1_speaker_gain;
+	bool z1_speaker_boost;
 	bool dl_pwr;			/* downlink DAC currently powered */
 };
 
@@ -132,7 +130,7 @@ static const struct reg_sequence mt6323_codec_init[] = {
 	{ AUDTOP_CON(1),   0x0140 },
 	{ AUDTOP_CON(2),   0x00c0 },
 	{ AUDTOP_CON(3),   0x0200 },
-	{ AUDTOP_CON(5),   0x1114 },	/* factory DAC bias; bit12 must stay set */
+	{ AUDTOP_CON(5),   0x1114 },	/* factory idle PGA + DAC bias */
 	{ AUDTOP_CON(6),   0x37a2 },	/* factory headphone depop pre-stage */
 	{ AUDTOP_CON(6),   0x37e2 },
 	{ AUDTOP_CON(8),   0x0200 },
@@ -143,9 +141,7 @@ static const struct reg_sequence mt6323_codec_init[] = {
 	{ ABB_AFE_PMIC_NEWIF_CFG1, 0x0018 },
 	{ ABB_AFE_PMIC_NEWIF_CFG2, 0x302f },	/* UL up8x rxif ADC voice mode */
 	{ ABB_AFE_PMIC_NEWIF_CFG3, 0xf872 },
-	/* Conservative default analog output gain: headphone 0dB, lineout -10dB. */
-	{ ZCD_CON2, ZCD_GAIN_REG(ZCD_GAIN_0DB) },
-	{ ZCD_CON1, ZCD_GAIN_REG(ZCD_GAIN_N10DB) },
+	/* Internal class-D only; Z1 uses HP Driver + GPIO140 external amp. */
 	{ SPK_CON(9), 0x0400 },		/* class-D speaker PGA gain +6dB; "Speaker Volume" owns it */
 };
 
@@ -208,7 +204,7 @@ static int mt6323_dac_event(struct snd_soc_dapm_widget *w,
 		mutex_lock(&priv->newif_lock);
 		priv->dl_pwr = true;
 		mutex_unlock(&priv->newif_lock);
-		/* Keep the factory DAC bias bit while the output path is active. */
+		/* Factory idle PGA/bias; the HP event applies the active PGA later. */
 		regmap_write(priv->regmap, AUDTOP_CON(5), 0x1114);
 		/* scoped to the DAC's own bits: the UL mic path shares CON0 */
 		regmap_update_bits(priv->regmap, AUDTOP_CON(0), 0x7010, 0x7010);
@@ -218,11 +214,38 @@ static int mt6323_dac_event(struct snd_soc_dapm_widget *w,
 		priv->dl_pwr = false;
 		mutex_unlock(&priv->newif_lock);
 		regmap_update_bits(priv->regmap, AUDTOP_CON(0), 0x7010, 0x6010);
-		/* Preserve the factory DAC bias bit across stream teardown. */
+		/* Restore the factory idle PGA and retain the low bias bits. */
 		regmap_write(priv->regmap, AUDTOP_CON(5), 0x1114);
 		break;
 	}
 	return 0;
+}
+
+/* The PGA is physically shared with the headphone socket. The requested
+ * speaker profile is effective only while that endpoint is disconnected.
+ * Caller holds the card DAPM mutex, including the DAPM event paths.
+ */
+static unsigned int z1_hp_gain(struct snd_soc_component *comp, bool gain, bool boost)
+{
+	if (!gain || snd_soc_dapm_get_pin_status(snd_soc_component_to_dapm(comp),
+					       "Headphone"))
+		return Z1_HP_GAIN_HEADSET;
+	return boost ? Z1_HP_GAIN_BOOST : Z1_HP_GAIN_STOCK;
+}
+
+static int z1_headphone_event(struct snd_soc_dapm_widget *w,
+			      struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct mt6323_codec_priv *priv = snd_soc_component_get_drvdata(comp);
+
+	if (!of_machine_is_compatible("jbo,z1") || !priv->z1_hp_active)
+		return 0;
+	/* Re-evaluate on jack/pin handover even if the shared HP driver stays on. */
+	return regmap_update_bits(priv->regmap, AUDTOP_CON(5),
+				  AUDTOP_CON5_HP_GAIN_MASK,
+				  z1_hp_gain(comp, priv->z1_speaker_gain,
+					     priv->z1_speaker_boost));
 }
 
 /*
@@ -269,8 +292,12 @@ static int mt6323_hp_event(struct snd_soc_dapm_widget *w,
 			ret = regmap_multi_reg_write(priv->regmap, release_depop,
 						     ARRAY_SIZE(release_depop));
 		}
-		if (!ret && priv->z1_speaker_gain)
-			ret = regmap_update_bits(priv->regmap, AUDTOP_CON(5), 0x7700, 0x5500);
+		if (!ret)
+			ret = regmap_update_bits(priv->regmap, AUDTOP_CON(5),
+						 AUDTOP_CON5_HP_GAIN_MASK,
+						 z1_hp_gain(snd_soc_dapm_to_component(w->dapm),
+							    priv->z1_speaker_gain,
+							    priv->z1_speaker_boost));
 		priv->z1_hp_active = !ret;
 		if (ret)
 			regmap_multi_reg_write(priv->regmap, disable, ARRAY_SIZE(disable));
@@ -585,7 +612,10 @@ static const struct snd_soc_dapm_widget mt6323_dapm_widgets[] = {
 	SND_SOC_DAPM_OUT_DRV_E("HP Driver", SND_SOC_NOPM, 0, 0, NULL, 0,
 			       mt6323_hp_event,
 			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_OUTPUT("Headphone"),
+	/* Same output endpoint, with events for shared-PGA jack handover. */
+	{ .id = snd_soc_dapm_output, .name = "Headphone", .reg = SND_SOC_NOPM,
+	  .event = z1_headphone_event,
+	  .event_flags = SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD },
 	SND_SOC_DAPM_OUT_DRV_E("Speaker Driver", SND_SOC_NOPM, 0, 0, NULL, 0,
 			       mt6323_speaker_event,
 			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
@@ -635,8 +665,8 @@ static const struct snd_soc_dapm_route mt6323_dapm_routes[] = {
 	.put = snd_soc_dapm_put_component_pin_switch, \
 	.private_value = (unsigned long)xname }
 
-/* Output volume: -10dB .. +8dB in 1dB steps (the inverted ZCD gain field). */
-static const DECLARE_TLV_DB_SCALE(mt6323_dl_tlv, -1000, 100, 0);
+/* Actual MT6323 HP PGA, AUDTOP_CON5[14:12]/[10:8]. */
+static const DECLARE_TLV_DB_SCALE(mt6323_dl_tlv, -1400, 200, 0);
 
 /*
  * Class-D speaker PGA gain SPK_CON9[11:8]. Stock dB table {-60,0,4,5,...,17} for
@@ -653,9 +683,7 @@ static const DECLARE_TLV_DB_SCALE(mt6323_voice_tlv, -2200, 200, 0);
 
 static const struct snd_kcontrol_new mt6323_snd_controls[] = {
 	MT6323_PIN_SWITCH("Headphone"),
-	SOC_DOUBLE_TLV("Headphone Volume", ZCD_CON2, 0, 7, ZCD_GAIN_CTL_MAX, 1,
-		       mt6323_dl_tlv),
-	SOC_DOUBLE_TLV("Lineout Volume", ZCD_CON1, 0, 7, ZCD_GAIN_CTL_MAX, 1,
+	SOC_DOUBLE_TLV("Headphone Volume", AUDTOP_CON(5), 12, 8, 7, 0,
 		       mt6323_dl_tlv),
 	SOC_SINGLE_TLV("Speaker Volume", SPK_CON(9), 8, 0x0f, 0, mt6323_spk_tlv),
 	SOC_SINGLE_TLV("Earpiece Volume", AUDTOP_CON(7), 4, 15, 0, mt6323_voice_tlv),
@@ -676,20 +704,25 @@ static int z1_gain_get(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *val)
 	return 0;
 }
 
-static int z1_gain_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *val)
+static int z1_profile_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *val,
+			  bool boost_control)
 {
 	struct snd_soc_component *comp = snd_kcontrol_chip(ctl);
 	struct mt6323_codec_priv *priv = snd_soc_component_get_drvdata(comp);
 	bool enable = !!val->value.integer.value[0];
+	bool *setting = boost_control ? &priv->z1_speaker_boost : &priv->z1_speaker_gain;
 	int ret = 0;
 
 	snd_soc_dapm_mutex_lock(comp->card);
-	if (priv->z1_speaker_gain != enable) {
+	if (*setting != enable) {
 		if (priv->z1_hp_active)
 			ret = regmap_update_bits(priv->regmap, AUDTOP_CON(5),
-						 0x7700, enable ? 0x5500 : 0x2200);
+						 AUDTOP_CON5_HP_GAIN_MASK,
+						 z1_hp_gain(comp,
+							boost_control ? priv->z1_speaker_gain : enable,
+							boost_control ? enable : priv->z1_speaker_boost));
 		if (!ret) {
-			WRITE_ONCE(priv->z1_speaker_gain, enable);
+			WRITE_ONCE(*setting, enable);
 			ret = 1;
 		}
 	}
@@ -697,8 +730,31 @@ static int z1_gain_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *val)
 	return ret;
 }
 
-static const struct snd_kcontrol_new z1_gain_control =
-	SOC_SINGLE_BOOL_EXT("Z1 Speaker Gain Switch", 0, z1_gain_get, z1_gain_put);
+static int z1_gain_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *val)
+{
+	return z1_profile_put(ctl, val, false);
+}
+
+static int z1_boost_get(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *val)
+{
+	struct mt6323_codec_priv *priv = snd_soc_component_get_drvdata(snd_kcontrol_chip(ctl));
+
+	val->value.integer.value[0] = READ_ONCE(priv->z1_speaker_boost);
+	return 0;
+}
+
+static int z1_boost_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *val)
+{
+	return z1_profile_put(ctl, val, true);
+}
+
+/* The legacy switch retains its original 0x2200/0x5500 meaning. Boost adds
+ * the maximum 0dB PGA step only while Gain is on and headphones are off.
+ */
+static const struct snd_kcontrol_new z1_gain_controls[] = {
+	SOC_SINGLE_BOOL_EXT("Z1 Speaker Gain Switch", 0, z1_gain_get, z1_gain_put),
+	SOC_SINGLE_BOOL_EXT("Z1 Speaker Boost Switch", 0, z1_boost_get, z1_boost_put),
+};
 
 static int mt6323_component_probe(struct snd_soc_component *component)
 {
@@ -720,7 +776,8 @@ static int mt6323_component_probe(struct snd_soc_component *component)
 	 */
 	snd_soc_component_init_regmap(component, priv->regmap);
 	if (of_machine_is_compatible("jbo,z1")) {
-		int ret = snd_soc_add_component_controls(component, &z1_gain_control, 1);
+		int ret = snd_soc_add_component_controls(component, z1_gain_controls,
+						 ARRAY_SIZE(z1_gain_controls));
 
 		if (ret)
 			return ret;
