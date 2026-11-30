@@ -851,6 +851,16 @@ static int raw_to_mcelsius_v1_5(struct mtk_thermal *mt, int sensno, s32 raw)
 	return (format_2 + tmp) * 100;
 }
 
+static int raw_to_mcelsius_mt6572(struct mtk_thermal *mt, int sensno, s32 raw)
+{
+	raw &= 0xfff;
+	if (!raw)
+		return THERMAL_TEMP_INVALID;
+
+	/* Physical sensor 1 uses the non-contiguous VTSABB calibration slot. */
+	return raw_to_mcelsius_v1_5(mt, mt->conf->vts_index[sensno], raw);
+}
+
 static int raw_to_mcelsius_v2(struct mtk_thermal *mt, int sensno, s32 raw)
 {
 	s32 format_1;
@@ -975,12 +985,19 @@ static int mtk_thermal_bank_temperature(struct mtk_thermal_bank *bank)
 static int mtk_read_temp(struct thermal_zone_device *tz, int *temperature)
 {
 	struct mtk_thermal_bank *bank = thermal_zone_device_priv(tz);
+	int temp;
 
 	mtk_thermal_get_bank(bank);
 
-	*temperature = mtk_thermal_bank_temperature(bank);
+	temp = mtk_thermal_bank_temperature(bank);
 
 	mtk_thermal_put_bank(bank);
+
+	if (bank->mt->conf->version == MTK_THERMAL_MT6572 &&
+	    !mtk_thermal_temp_is_valid(temp))
+		return -EAGAIN;
+
+	*temperature = temp;
 
 	return 0;
 }
@@ -1156,20 +1173,25 @@ static int mtk_thermal_extract_efuse_v1(struct mtk_thermal *mt, u32 *buf)
 
 static int mtk_thermal_extract_efuse_mt6572(struct mtk_thermal *mt, u32 *buf)
 {
-	int i, ver;
-	bool calibrate = true;
+	int i, ver, adc_oe;
 
-	mt->adc_ge = CALIB_BUF1_ADC_GE_MT6572(buf[1]);
+	/* Validate before changing any of the default calibration values. */
 	ver = CALIB_BUF1_THERMAL_VER_MT6572(buf[1]);
 	if (ver == 0) {
-		mt->adc_oe = CALIB_BUF1_ADC_OE_MT6572_VER0(buf[1]);
-		calibrate = CALIB_BUF1_ADC_CALI_EN_MT6572_VER0(buf[1]);
+		if (!CALIB_BUF1_ADC_CALI_EN_MT6572_VER0(buf[1]))
+			return -EINVAL;
+		adc_oe = CALIB_BUF1_ADC_OE_MT6572_VER0(buf[1]);
 	} else if (ver == 1) {
-		mt->adc_oe = CALIB_BUF1_ADC_OE_MT6572_VER1(buf[1]);
-		calibrate = CALIB_BUF1_ADC_CALI_EN_MT6572_VER0(buf[1]);
-	} else if (ver > 1 || !calibrate)
+		if (!CALIB_BUF1_ADC_CALI_EN_MT6572_VER1(buf[1]))
+			return -EINVAL;
+		adc_oe = CALIB_BUF1_ADC_OE_MT6572_VER1(buf[1]);
+	} else {
 		/* otherwise efuse may be not blown, use default values */
 		return -EINVAL;
+	}
+
+	mt->adc_ge = CALIB_BUF1_ADC_GE_MT6572(buf[1]);
+	mt->adc_oe = adc_oe;
 
 	for (i = 0; i < mt->conf->num_sensors; i++) {
 		switch (mt->conf->vts_index[i]) {
@@ -1285,8 +1307,12 @@ static int mtk_thermal_get_calibration_data(struct device *dev,
 	/* Start with default values */
 	mt->adc_ge = 512;
 	mt->adc_oe = 512;
-	for (i = 0; i < mt->conf->num_sensors; i++)
-		mt->vts[i] = 260;
+	for (i = 0; i < mt->conf->num_sensors; i++) {
+		if (mt->conf->version == MTK_THERMAL_MT6572)
+			mt->vts[mt->conf->vts_index[i]] = 260;
+		else
+			mt->vts[i] = 260;
+	}
 	mt->degc_cali = 40;
 	mt->o_slope = 0;
 
@@ -1490,8 +1516,9 @@ static int mtk_thermal_probe(struct platform_device *pdev)
 
 	if (mt->conf->version == MTK_THERMAL_V1)
 		mt->raw_to_mcelsius = raw_to_mcelsius_v1;
-	else if (mt->conf->version == MTK_THERMAL_MT6572 ||
-	         mt->conf->version == MTK_THERMAL_V1_5)
+	else if (mt->conf->version == MTK_THERMAL_MT6572)
+		mt->raw_to_mcelsius = raw_to_mcelsius_mt6572;
+	else if (mt->conf->version == MTK_THERMAL_V1_5)
 		mt->raw_to_mcelsius = raw_to_mcelsius_v1_5;
 	else if (mt->conf->version == MTK_THERMAL_V2)
 		mt->raw_to_mcelsius = raw_to_mcelsius_v2;
