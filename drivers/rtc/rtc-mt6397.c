@@ -19,8 +19,18 @@
 #include <linux/mod_devicetable.h>
 
 #define MT6323_RTC_AL_HOU	0x001c
-#define MT6323_RTC_FG_MASK	GENMASK(15, 8)
+#define MT6323_RTC_FG_MASK	GENMASK(14, 8)
 #define MT6323_RTC_FG_MAX	100
+
+static const struct mtk_rtc_data mt6323_rtc_data = {
+	.wrtgr = RTC_WRTGR_MT6323,
+};
+
+static int mtk_rtc_year_offset(struct mt6397_rtc *rtc)
+{
+	/* MT6323 firmware stores years since 1968, not struct rtc_time's 1900. */
+	return rtc->data == &mt6323_rtc_data ? 68 : 0;
+}
 
 static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
 {
@@ -89,7 +99,7 @@ static int mt6323_rtc_fg_write(void *priv, unsigned int offset, void *val,
 	if (ret)
 		goto out_unlock;
 
-	/* Preserve the alarm hour and all other bits in the low byte. */
+	/* Preserve the alarm hour, other low-byte bits and reserved bit 15. */
 	expected = (data & ~MT6323_RTC_FG_MASK) |
 		   FIELD_PREP(MT6323_RTC_FG_MASK, soc);
 	ret = regmap_write(rtc->regmap, reg, expected);
@@ -149,7 +159,7 @@ static int __mtk_rtc_read_time(struct mt6397_rtc *rtc,
 	tm->tm_mday = data[RTC_OFFSET_DOM];
 	tm->tm_wday = data[RTC_OFFSET_DOW];
 	tm->tm_mon = data[RTC_OFFSET_MTH] & RTC_TC_MTH_MASK;
-	tm->tm_year = data[RTC_OFFSET_YEAR];
+	tm->tm_year = data[RTC_OFFSET_YEAR] + mtk_rtc_year_offset(rtc);
 
 	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_TC_SEC, sec);
 exit:
@@ -188,7 +198,7 @@ static int mtk_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	data[RTC_OFFSET_DOM] = tm->tm_mday;
 	data[RTC_OFFSET_DOW] = tm->tm_wday + 1;
 	data[RTC_OFFSET_MTH] = tm->tm_mon + 1;
-	data[RTC_OFFSET_YEAR] = tm->tm_year;
+	data[RTC_OFFSET_YEAR] = tm->tm_year - mtk_rtc_year_offset(rtc);
 
 	mutex_lock(&rtc->lock);
 	ret = regmap_bulk_write(rtc->regmap, rtc->addr_base + RTC_TC_SEC,
@@ -234,7 +244,8 @@ static int mtk_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	tm->tm_hour = data[RTC_OFFSET_HOUR] & RTC_AL_HOU_MASK;
 	tm->tm_mday = data[RTC_OFFSET_DOM] & RTC_AL_DOM_MASK;
 	tm->tm_mon = data[RTC_OFFSET_MTH] & RTC_AL_MTH_MASK;
-	tm->tm_year = data[RTC_OFFSET_YEAR] & RTC_AL_YEA_MASK;
+	tm->tm_year = (data[RTC_OFFSET_YEAR] & RTC_AL_YEA_MASK) +
+		      mtk_rtc_year_offset(rtc);
 
 	tm->tm_mon--;
 
@@ -268,7 +279,8 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	data[RTC_OFFSET_MTH] = ((data[RTC_OFFSET_MTH] & ~(RTC_AL_MTH_MASK)) |
 				((tm->tm_mon + 1) & RTC_AL_MTH_MASK));
 	data[RTC_OFFSET_YEAR] = ((data[RTC_OFFSET_YEAR] & ~(RTC_AL_YEA_MASK)) |
-				(tm->tm_year & RTC_AL_YEA_MASK));
+				((tm->tm_year - mtk_rtc_year_offset(rtc)) &
+				 RTC_AL_YEA_MASK));
 
 	if (alm->enabled) {
 		ret = regmap_bulk_write(rtc->regmap,
@@ -310,6 +322,19 @@ static const struct rtc_class_ops mtk_rtc_ops = {
 	.read_alarm = mtk_rtc_read_alarm,
 	.set_alarm  = mtk_rtc_set_alarm,
 };
+
+static void mtk_rtc_set_range(struct mt6397_rtc *rtc)
+{
+	struct rtc_device *rtc_dev = rtc->rtc_dev;
+	int year_offset = mtk_rtc_year_offset(rtc);
+
+	rtc_dev->range_min = mktime64(1900 + year_offset, 1, 1, 0, 0, 0);
+	rtc_dev->range_max = mktime64(2027 + year_offset, 12, 31, 23, 59, 59);
+	/* MT6323 already returns calendar years; do not wrap its native range. */
+	rtc_dev->set_start_time = !year_offset;
+	if (!year_offset)
+		rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
+}
 
 static int mtk_rtc_probe(struct platform_device *pdev)
 {
@@ -366,10 +391,7 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	device_init_wakeup(&pdev->dev, true);
 
 	rtc->rtc_dev->ops = &mtk_rtc_ops;
-	rtc->rtc_dev->range_min = RTC_TIMESTAMP_BEGIN_1900;
-	rtc->rtc_dev->range_max = mktime64(2027, 12, 31, 23, 59, 59);
-	rtc->rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
-	rtc->rtc_dev->set_start_time = true;
+	mtk_rtc_set_range(rtc);
 
 	ret = devm_rtc_register_device(rtc->rtc_dev);
 	if (ret)
@@ -418,7 +440,7 @@ static const struct mtk_rtc_data mt6397_rtc_data = {
 };
 
 static const struct of_device_id mt6397_rtc_of_match[] = {
-	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6397_rtc_data },
+	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6323_rtc_data },
 	{ .compatible = "mediatek,mt6357-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6358-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6397-rtc", .data = &mt6397_rtc_data },
