@@ -585,13 +585,63 @@ static enum z1_temp_gate z1_charger_temp_check(struct z1_charger *chg,
 	return Z1_TEMP_UNCALIBRATED;
 }
 
+static void z1_charger_probe_handoff(struct z1_charger *chg, int read_ret,
+				     unsigned int dump0)
+{
+	/*
+	 * If LK handed over live USB charging (CHRDET + CHR_EN + CSDAC_EN),
+	 * refresh our setpoints and watchdog cleanly without cutting CHR_EN:
+	 * dropping CHR_EN even briefly on VBUS-powered / weak-battery boots
+	 * may collapse VSYS immediately after probe.
+	 */
+	if (!read_ret && chg->online &&
+	    (dump0 & (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) ==
+	    (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) {
+		chg->disable_pending = true;
+		if (!z1_charger_enable(chg)) {
+			chg->charging = true;
+			chg->disable_pending = false;
+			dev_info(chg->dev,
+				 "preserving active LK charger handoff (CHR_CON0=0x%04x)\n",
+				 dump0);
+			return;
+		}
+		dev_warn(chg->dev,
+			 "LK handoff refresh failed, disabling charger\n");
+	}
+	chg->disable_pending = true;
+	z1_charger_disable(chg);
+}
+
+static void z1_charger_heartbeat(struct z1_charger *chg)
+{
+	unsigned int c0;
+
+	/* A 4 s watchdog expiry can clear CHR_EN between 2 s poll ticks. */
+	if (regmap_read(chg->regmap, MT6323_CHR_CON0, &c0)) {
+		chg->disable_pending = true;
+		return;
+	}
+	if ((c0 & (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) !=
+	    (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) {
+		chg->disable_pending = true;
+		return;
+	}
+
+	/* Already enabled: heartbeat.  If the feed ever fails repeatedly
+	 * the 4 s watchdog cuts charging by itself (safe direction). */
+	if (z1_charger_feed_wdt(chg)) {
+		dev_err_ratelimited(chg->dev, "watchdog feed failed\n");
+		chg->disable_pending = true;
+	}
+}
+
 /* Called with chg->lock held, once per poll tick (2 s).  Applies the
  * charge policy: enable only with charger present AND battery temperature
  * in window; re-feed the watchdog while charging; take the vendor disable
  * path when the charger leaves or the gate says no. */
 static void z1_charger_apply(struct z1_charger *chg, bool online)
 {
-	unsigned int c0;
 	int temp = INT_MIN;
 
 	if (chg->stopping)
@@ -608,8 +658,12 @@ static void z1_charger_apply(struct z1_charger *chg, bool online)
 
 	if (!chg->bat_psy) {
 		chg->bat_psy = power_supply_get_by_name(Z1_BATTERY_PSY_NAME);
-		if (!chg->bat_psy)
-			return; /* battery driver not up yet: stay off */
+		if (!chg->bat_psy) {
+			/* Keep active LK handoff charging fed while battery psy probes. */
+			if (chg->charging)
+				z1_charger_heartbeat(chg);
+			return;
+		}
 	}
 
 	switch (z1_charger_temp_check(chg, &temp)) {
@@ -656,23 +710,7 @@ static void z1_charger_apply(struct z1_charger *chg, bool online)
 		return;
 	}
 
-	/* A 4 s watchdog expiry can clear CHR_EN between 2 s poll ticks. */
-	if (regmap_read(chg->regmap, MT6323_CHR_CON0, &c0)) {
-		chg->disable_pending = true;
-		return;
-	}
-	if ((c0 & (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) !=
-	    (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) {
-		chg->disable_pending = true;
-		return;
-	}
-
-	/* Already enabled: heartbeat.  If the feed ever fails repeatedly
-	 * the 4 s watchdog cuts charging by itself (safe direction). */
-	if (z1_charger_feed_wdt(chg)) {
-		dev_err_ratelimited(chg->dev, "watchdog feed failed\n");
-		chg->disable_pending = true;
-	}
+	z1_charger_heartbeat(chg);
 }
 
 static int z1_charger_get_property(struct power_supply *psy,
@@ -874,9 +912,8 @@ static int z1_charger_probe(struct platform_device *pdev)
 		return ret;
 
 	/* From here probe always succeeds: pending cleanup has a live worker.
-	 * Treat inherited LK state as unknown, even if diagnostics cannot read it.
+	 * Treat inherited LK state as unknown unless cleanly handed off active.
 	 */
-	chg->disable_pending = true;
 	ret = regmap_read(chg->regmap, MT6323_CHR_CON0, &dump0);
 	if (!ret) {
 		chg->online = !!(dump0 & BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT));
@@ -890,7 +927,7 @@ static int z1_charger_probe(struct platform_device *pdev)
 	if (!regmap_read(chg->regmap, MT6323_CHRSTATUS, &dump142))
 		dev_info(dev, "initial CHRSTATUS=0x%04x\n", dump142);
 	mutex_lock(&chg->lock);
-	z1_charger_disable(chg);
+	z1_charger_probe_handoff(chg, ret, dump0);
 	mutex_unlock(&chg->lock);
 
 	/* PMIC CHRDET IRQ (hwirq 10) is optional: the mt6397 irq domain has
