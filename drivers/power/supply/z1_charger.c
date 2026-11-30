@@ -64,7 +64,7 @@
  *     hardware cuts charging by itself -- the 2 s poll work is the feed
  *     heartbeat (2x margin), so driver death also stops charging (safe).
  *   HW init (vendor charging_hw_init): VBAT_OV_EN + VBAT_OV_VTH=1 (4.3 V)
- *     CHR_CON6, VCDT_HV_EN CHR_CON1.0, USBDL force-exit CHR_CON16.2/.3,
+ *     CHR_CON6, VCDT_HV_EN CHR_CON0.0, USBDL force-exit CHR_CON16.2/.3,
  *     BC11 reset CHR_CON18.0/.1, CSDAC_MODE CHR_CON23.2, BATON_EN CHR_CON7.0,
  *     ULC_DET_EN CHR_CON23.7, LOW_ICH_DB CHR_CON22[5:0]=1.
  *   disable (vendor FALSE branch): CHR_CON15 INT_EN/FLAG_WR=0,
@@ -112,7 +112,6 @@
 #define Z1_CHR_CON0_VCDT_HV_EN		BIT(0)
 #define Z1_CHR_CON0_CSDAC_EN		BIT(3)
 #define Z1_CHR_CON0_CHR_EN		BIT(4)
-#define Z1_CHR_CON1_VCDT_HV_EN		BIT(0)
 #define Z1_CHR_CON2_VBAT_CV_EN		BIT(1)
 #define Z1_CHR_CON2_CS_EN		BIT(3)
 #define Z1_CHR_CON3_VBAT_CV_VTH_MASK	0x1f	/* [4:0], idx0 = 4.2 V */
@@ -351,9 +350,12 @@ static int z1_charger_hw_init(struct z1_charger *chg)
 				   Z1_CHR_CON6_VBAT_OV_VTH_SHIFT));
 	if (ret)
 		return ret;
-	ret = regmap_update_bits(map, MT6323_CHR_CON1,
-				  Z1_CHR_CON1_VCDT_HV_EN,
-				  Z1_CHR_CON1_VCDT_HV_EN);
+	/* Vendor upmu_set_rg_vcdt_hv_en() targets CHR_CON0[0].
+	 * CHR_CON1[3:0] is the LV threshold; do not change its calibration.
+	 */
+	ret = regmap_update_bits(map, MT6323_CHR_CON0,
+				  Z1_CHR_CON0_VCDT_HV_EN,
+				  Z1_CHR_CON0_VCDT_HV_EN);
 	if (ret)
 		return ret;
 	ret = regmap_update_bits(map, MT6323_CHR_CON16,
