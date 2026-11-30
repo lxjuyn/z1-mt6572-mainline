@@ -181,6 +181,7 @@ struct mt6572_afe {
 	struct device *dev;
 	struct regmap *regmap;
 	struct clk *clk;
+	int irq;
 	struct snd_pcm_substream *dl1_substream;	/* active DL1 stream */
 	struct snd_pcm_substream *awb_substream;	/* active AWB stream */
 	unsigned int dl_gain;				/* "Playback Volume" */
@@ -474,7 +475,7 @@ static int mt6572_afe_awb_trigger(struct mt6572_afe *afe,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		afe->awb_substream = substream;
+		WRITE_ONCE(afe->awb_substream, substream);
 		regmap_set_bits(afe->regmap, AFE_IRQ_MCU_CON, AFE_IRQ_MCU_CON_IRQ2_ON);
 		regmap_set_bits(afe->regmap, AFE_DAC_CON0, AFE_DAC_CON0_AWB_ON);
 		if (afe->awb_mic)
@@ -489,7 +490,7 @@ static int mt6572_afe_awb_trigger(struct mt6572_afe *afe,
 					  AFE_ADDA_UL_SRC_CON0_ON);
 		regmap_clear_bits(afe->regmap, AFE_DAC_CON0, AFE_DAC_CON0_AWB_ON);
 		regmap_clear_bits(afe->regmap, AFE_IRQ_MCU_CON, AFE_IRQ_MCU_CON_IRQ2_ON);
-		afe->awb_substream = NULL;
+		WRITE_ONCE(afe->awb_substream, NULL);
 		return 0;
 	default:
 		return -EINVAL;
@@ -508,7 +509,7 @@ static int mt6572_afe_pcm_trigger(struct snd_soc_component *comp,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		afe->dl1_substream = substream;
+		WRITE_ONCE(afe->dl1_substream, substream);
 		/* atomic: memif start + period IRQ only (HW-IRQ driven) */
 		regmap_set_bits(afe->regmap, AFE_IRQ_MCU_CON, AFE_IRQ_MCU_CON_IRQ1_ON);
 		regmap_set_bits(afe->regmap, AFE_DAC_CON0, AFE_DAC_CON0_DL1_ON);
@@ -519,11 +520,26 @@ static int mt6572_afe_pcm_trigger(struct snd_soc_component *comp,
 		/* minimal stop: DL1 memif + period IRQ only; .prepare re-asserts the rest */
 		regmap_clear_bits(afe->regmap, AFE_IRQ_MCU_CON, AFE_IRQ_MCU_CON_IRQ1_ON);
 		regmap_clear_bits(afe->regmap, AFE_DAC_CON0, AFE_DAC_CON0_DL1_ON);
-		afe->dl1_substream = NULL;
+		WRITE_ONCE(afe->dl1_substream, NULL);
 		return 0;
 	default:
 		return -EINVAL;
 	}
+}
+
+/*
+ * STOP runs under the PCM stream lock, which period_elapsed() also takes.
+ * Drain an already-running shared IRQ here, outside that lock, before PCM
+ * core can release/reconfigure the runtime or its DMA buffer. Never wait in
+ * trigger: an IRQ waiting for the stream lock would deadlock with STOP.
+ */
+static int mt6572_afe_pcm_sync_stop(struct snd_soc_component *comp,
+				  struct snd_pcm_substream *substream)
+{
+	struct mt6572_afe *afe = snd_soc_component_get_drvdata(comp);
+
+	synchronize_irq(afe->irq);
+	return 0;
 }
 
 static snd_pcm_uframes_t mt6572_afe_pcm_pointer(struct snd_soc_component *comp,
@@ -833,6 +849,7 @@ static const struct snd_soc_component_driver mt6572_afe_component = {
 	.prepare = mt6572_afe_pcm_prepare,
 	.hw_free = mt6572_afe_pcm_hw_free,
 	.trigger = mt6572_afe_pcm_trigger,
+	.sync_stop = mt6572_afe_pcm_sync_stop,
 	.pointer = mt6572_afe_pcm_pointer,
 	.pcm_construct = mt6572_afe_pcm_new,
 };
@@ -841,6 +858,7 @@ static const struct snd_soc_component_driver mt6572_afe_component = {
 static irqreturn_t mt6572_afe_irq(int irq, void *dev_id)
 {
 	struct mt6572_afe *afe = dev_id;
+	struct snd_pcm_substream *dl1, *awb;
 	unsigned int status;
 
 	regmap_read(afe->regmap, AFE_IRQ_MCU_STATUS, &status);
@@ -850,10 +868,15 @@ static irqreturn_t mt6572_afe_irq(int irq, void *dev_id)
 		return IRQ_HANDLED;
 	}
 
-	if ((status & AFE_IRQ_MCU_STATUS_IRQ1) && afe->dl1_substream)
-		snd_pcm_period_elapsed(afe->dl1_substream);
-	if ((status & AFE_IRQ_MCU_STATUS_IRQ2) && afe->awb_substream)
-		snd_pcm_period_elapsed(afe->awb_substream);
+	/* Snapshot each owner once; sync_stop keeps its runtime alive until
+	 * this handler returns, even if STOP concurrently clears the owner.
+	 */
+	dl1 = READ_ONCE(afe->dl1_substream);
+	awb = READ_ONCE(afe->awb_substream);
+	if ((status & AFE_IRQ_MCU_STATUS_IRQ1) && dl1)
+		snd_pcm_period_elapsed(dl1);
+	if ((status & AFE_IRQ_MCU_STATUS_IRQ2) && awb)
+		snd_pcm_period_elapsed(awb);
 
 	regmap_write(afe->regmap, AFE_IRQ_MCU_CLR, status);
 	return IRQ_HANDLED;
@@ -914,6 +937,7 @@ static int mt6572_afe_pcm_dev_probe(struct platform_device *pdev)
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
+	afe->irq = irq;
 	ret = devm_request_irq(dev, irq, mt6572_afe_irq, 0, "mt6572-afe", afe);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request AFE irq %d\n", irq);
