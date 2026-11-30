@@ -322,7 +322,7 @@ static int z1_charger_hw_init(struct z1_charger *chg)
 				 Z1_CHR_CON13_CHRWDT_TD_MASK, 0);
 	if (ret)
 		return ret;
-	ret = regmap_update_bits(map, MT6323_CHR_CON13,
+	ret = regmap_write_bits(map, MT6323_CHR_CON13,
 				  Z1_CHR_CON13_CHRWDT_EN | Z1_CHR_CON13_CHRWDT_WR,
 				  Z1_CHR_CON13_CHRWDT_EN | Z1_CHR_CON13_CHRWDT_WR);
 	if (ret)
@@ -337,7 +337,7 @@ static int z1_charger_hw_init(struct z1_charger *chg)
 	 * probes (~20 s later) it has long expired and the PMIC can
 	 * refuse CHR_EN until the flag is cleared.  The vendor
 	 * charging_reset_watch_dog_timer() writes this every time. */
-	ret = regmap_update_bits(map, MT6323_CHR_CON15,
+	ret = regmap_write_bits(map, MT6323_CHR_CON15,
 				  Z1_CHR_CON15_CHRWDT_FLAG_WR,
 				  Z1_CHR_CON15_CHRWDT_FLAG_WR);
 	if (ret)
@@ -536,11 +536,16 @@ static int z1_charger_feed_wdt(struct z1_charger *chg)
 	struct regmap *map = chg->regmap;
 	int ret;
 
+	/* WR/FLAG_WR are write triggers, not just stored configuration.
+	 * Like vendor pmic_config_interface(), send a bus write every tick
+	 * even when their readback is still 1. regmap_update_bits() can skip
+	 * an unchanged value and silently fail to refresh the watchdog.
+	 */
 	ret = regmap_update_bits(map, MT6323_CHR_CON13,
 				  Z1_CHR_CON13_CHRWDT_TD_MASK, 0);
 	if (ret)
 		return ret;
-	ret = regmap_update_bits(map, MT6323_CHR_CON13,
+	ret = regmap_write_bits(map, MT6323_CHR_CON13,
 				  Z1_CHR_CON13_CHRWDT_WR |
 				  Z1_CHR_CON13_CHRWDT_EN,
 				  Z1_CHR_CON13_CHRWDT_WR |
@@ -552,7 +557,7 @@ static int z1_charger_feed_wdt(struct z1_charger *chg)
 				  Z1_CHR_CON15_CHRWDT_INT_EN);
 	if (ret)
 		return ret;
-	ret = regmap_update_bits(map, MT6323_CHR_CON15,
+	ret = regmap_write_bits(map, MT6323_CHR_CON15,
 				  Z1_CHR_CON15_CHRWDT_FLAG_WR,
 				  Z1_CHR_CON15_CHRWDT_FLAG_WR);
 	if (ret)
@@ -804,7 +809,7 @@ static int z1_charger_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct z1_charger *chg;
 	struct power_supply_config cfg = {};
-	unsigned int dump0, dump142;
+	unsigned int dump0 = 0, dump142;
 	unsigned int irq_flags;
 	int irq, ret;
 
