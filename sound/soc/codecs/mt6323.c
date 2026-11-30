@@ -212,8 +212,13 @@ static int mt6323_dac_event(struct snd_soc_dapm_widget *w,
 	case SND_SOC_DAPM_POST_PMD:
 		mutex_lock(&priv->newif_lock);
 		priv->dl_pwr = false;
+		/* Recording still needs the shared 1.4V VCM reference. DAPM
+		 * serializes this event with MIC UL power changes; match the
+		 * reciprocal dl_pwr check in mt6323_mic_event().
+		 */
+		regmap_update_bits(priv->regmap, AUDTOP_CON(0), 0x7010,
+				   priv->mic_pwr ? 0x7010 : 0x6010);
 		mutex_unlock(&priv->newif_lock);
-		regmap_update_bits(priv->regmap, AUDTOP_CON(0), 0x7010, 0x6010);
 		/* Restore the factory idle PGA and retain the low bias bits. */
 		regmap_write(priv->regmap, AUDTOP_CON(5), 0x1114);
 		break;
