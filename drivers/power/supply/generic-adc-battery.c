@@ -289,6 +289,8 @@ static void gab_z1_oam_work(struct work_struct *work)
 	if (READ_ONCE(adc_bat->stopping))
 		return;
 	adc_bat->oam_sample_s = now;
+	if (initialized && elapsed > Z1_OAM_MAX_ELAPSED_S)
+		z1_battery_ui_sample_failed(&adc_bat->ui);
 	if (!initialized) {
 		ret = gab_z1_oam_start(adc_bat, &mv, &supplied);
 	} else {
@@ -306,12 +308,25 @@ static void gab_z1_oam_work(struct work_struct *work)
 		ret = supplied;
 	if (ret) {
 		adc_bat->good_samples = 0;
+		z1_battery_ui_sample_failed(&adc_bat->ui);
 		dev_dbg(&adc_bat->psy->dev, "Z1 OAM sample unavailable: %d\n", ret);
 	} else {
 		if (adc_bat->good_samples < 3)
 			adc_bat->good_samples++;
-		capacity = z1_battery_ui_update(&adc_bat->ui, 100 - adc_bat->oam.d5,
-					       mv, supplied > 0);
+		{
+			bool was_low = adc_bat->ui.low_confirmed;
+			bool was_zero = adc_bat->ui.zero_confirmed;
+
+			capacity = z1_battery_ui_update(&adc_bat->ui,
+						       100 - adc_bat->oam.d5, mv,
+						       supplied > 0);
+			if (was_low != adc_bat->ui.low_confirmed ||
+			    was_zero != adc_bat->ui.zero_confirmed)
+				dev_info(&adc_bat->psy->dev,
+					 "Z1 low-voltage state: BATSNS %d mV, low %d, critical %d, UI %d%%, supplied %d\n",
+					 mv, adc_bat->ui.low_confirmed,
+					 adc_bat->ui.zero_confirmed, capacity, supplied);
+		}
 		/* Keep the retained estimate until a fresh follow-up sweep. */
 		if (initialized)
 			gab_z1_save_rtc_soc(adc_bat, capacity, false);
@@ -674,8 +689,10 @@ static int __maybe_unused gab_suspend(struct device *dev)
 	struct gab *adc_bat = dev_get_drvdata(dev);
 
 	cancel_delayed_work_sync(&adc_bat->bat_work);
-	if (adc_bat->use_oam)
+	if (adc_bat->use_oam) {
 		cancel_delayed_work_sync(&adc_bat->oam_work);
+		z1_battery_ui_sample_failed(&adc_bat->ui);
+	}
 	adc_bat->status = POWER_SUPPLY_STATUS_UNKNOWN;
 	return 0;
 }
