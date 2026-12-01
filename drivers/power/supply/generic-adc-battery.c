@@ -20,6 +20,7 @@
 #include <linux/iio/consumer.h>
 #include <linux/iio/types.h>
 #include <linux/ktime.h>
+#include <linux/limits.h>
 #include <linux/of.h>
 #include <linux/devm-helpers.h>
 
@@ -30,6 +31,7 @@
 #define JITTER_DEFAULT 10 /* hope 10ms is enough */
 #define Z1_OAM_START_SAMPLES	5
 #define Z1_OAM_RUN_SAMPLES	15
+#define Z1_OAM_ERROR_REPORT_SECONDS	60
 
 enum gab_chan_type {
 	GAB_VOLTAGE = 0,
@@ -77,6 +79,12 @@ struct gab {
 	struct z1_oam_state oam;
 	struct z1_battery_ui ui;
 	u64 oam_sample_s;
+	/* Diagnostic state owned only by oam_work; not a new capacity policy. */
+	u64 oam_last_success_s;
+	u64 oam_last_error_report_s;
+	u32 oam_failed_sweeps;
+	int oam_last_error;
+	bool oam_has_sample;
 };
 
 static struct gab *to_generic_bat(struct power_supply *psy)
@@ -277,6 +285,38 @@ static int gab_z1_oam_start(struct gab *adc_bat, int *vbat_mv, int *online)
 	return 0;
 }
 
+static void gab_z1_report_sweep(struct gab *adc_bat, int error, u64 now)
+{
+	s64 age = adc_bat->oam_has_sample
+		? (s64)(now - adc_bat->oam_last_success_s) : -1;
+
+	if (error) {
+		if (adc_bat->oam_failed_sweeps < U32_MAX)
+			adc_bat->oam_failed_sweeps++;
+		if (adc_bat->oam_failed_sweeps == 1 ||
+		    error != adc_bat->oam_last_error ||
+		    now - adc_bat->oam_last_error_report_s >= Z1_OAM_ERROR_REPORT_SECONDS) {
+			dev_warn(&adc_bat->psy->dev,
+				 "Z1 OAM sweep failed: error %d, consecutive %u, last-good-age %lld s (-1=none), retained UI %d%%\n",
+				 error, adc_bat->oam_failed_sweeps, (long long)age,
+				 READ_ONCE(adc_bat->last_capacity));
+			adc_bat->oam_last_error_report_s = now;
+		}
+		adc_bat->oam_last_error = error;
+		return;
+	}
+
+	if (adc_bat->oam_failed_sweeps)
+		dev_info(&adc_bat->psy->dev,
+			 "Z1 OAM sweep recovered: failures %u, previous-good-age %lld s (-1=none), UI %d%%\n",
+			 adc_bat->oam_failed_sweeps, (long long)age,
+			 READ_ONCE(adc_bat->last_capacity));
+	adc_bat->oam_failed_sweeps = 0;
+	adc_bat->oam_last_error = 0;
+	adc_bat->oam_last_success_s = now;
+	adc_bat->oam_has_sample = true;
+}
+
 static void gab_z1_oam_work(struct work_struct *work)
 {
 	struct gab *adc_bat = container_of(to_delayed_work(work), struct gab,
@@ -309,7 +349,6 @@ static void gab_z1_oam_work(struct work_struct *work)
 	if (ret) {
 		adc_bat->good_samples = 0;
 		z1_battery_ui_sample_failed(&adc_bat->ui);
-		dev_dbg(&adc_bat->psy->dev, "Z1 OAM sample unavailable: %d\n", ret);
 	} else {
 		if (adc_bat->good_samples < 3)
 			adc_bat->good_samples++;
@@ -335,6 +374,7 @@ static void gab_z1_oam_work(struct work_struct *work)
 			power_supply_changed(adc_bat->psy);
 		}
 	}
+	gab_z1_report_sweep(adc_bat, ret, ktime_get_boottime_seconds());
 
 	if (!READ_ONCE(adc_bat->stopping))
 		schedule_delayed_work(&adc_bat->oam_work, Z1_OAM_SWEEP_SECONDS * HZ);
@@ -482,6 +522,28 @@ static irqreturn_t gab_charged(int irq, void *dev_id)
 				      msecs_to_jiffies(JITTER_DEFAULT));
 
 	return IRQ_HANDLED;
+}
+
+static int gab_init_charged_irq(struct platform_device *pdev, struct gab *adc_bat)
+{
+	int irq, ret;
+
+	adc_bat->charge_finished = devm_gpiod_get_optional(&pdev->dev, "charged", GPIOD_IN);
+	if (IS_ERR(adc_bat->charge_finished))
+		return dev_err_probe(&pdev->dev, PTR_ERR(adc_bat->charge_finished),
+				     "Failed to get charged GPIO\n");
+	if (!adc_bat->charge_finished)
+		return 0;
+
+	irq = gpiod_to_irq(adc_bat->charge_finished);
+	if (irq < 0)
+		return dev_err_probe(&pdev->dev, irq, "Failed to get charged IRQ\n");
+	ret = devm_request_any_context_irq(&pdev->dev, irq, gab_charged,
+			IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
+			"battery charged", adc_bat);
+	if (ret < 0)
+		return dev_err_probe(&pdev->dev, ret, "Failed to register irq\n");
+	return 0;
 }
 
 static int gab_probe(struct platform_device *pdev)
@@ -651,17 +713,9 @@ static int gab_probe(struct platform_device *pdev)
 					     "Failed to register Z1 OAM delayed work\n");
 	}
 
-	adc_bat->charge_finished = devm_gpiod_get_optional(&pdev->dev, "charged", GPIOD_IN);
-	if (adc_bat->charge_finished) {
-		int irq;
-
-		irq = gpiod_to_irq(adc_bat->charge_finished);
-		ret = devm_request_any_context_irq(&pdev->dev, irq, gab_charged,
-				IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
-				"battery charged", adc_bat);
-		if (ret < 0)
-			return dev_err_probe(&pdev->dev, ret, "Failed to register irq\n");
-	}
+	ret = gab_init_charged_irq(pdev, adc_bat);
+	if (ret)
+		return ret;
 
 	if (adc_bat->use_oam) {
 		adc_bat->reboot_nb.notifier_call = gab_z1_reboot;
