@@ -503,10 +503,16 @@ struct msdc_host {
 	int cmd_rsp;
 
 	spinlock_t lock;
+	/* Ordinary request state: always acquired before lock (INTEN RMW). */
+	spinlock_t request_lock;
+	struct mmc_request *done_mrq;
+	unsigned long req_deadline;
 	struct mmc_request *mrq;
 	struct mmc_command *cmd;
 	struct mmc_data *data;
 	int error;
+	int reset_error;
+	int clock_error;
 
 	void __iomem *base;		/* host base address */
 	void __iomem *top_base;		/* host top register base address */
@@ -796,30 +802,38 @@ static void sdr_get_field(void __iomem *reg, u32 field, u32 *val)
 	*val = ((tv & field) >> (ffs((unsigned int)field) - 1));
 }
 
-static void msdc_reset_hw(struct msdc_host *host)
+static int msdc_reset_hw(struct msdc_host *host)
 {
 	u32 val;
+	int ret;
 
 	sdr_set_bits(host->base + MSDC_CFG, MSDC_CFG_RST);
-	readl_poll_timeout_atomic(host->base + MSDC_CFG, val, !(val & MSDC_CFG_RST), 0, 0);
+	ret = readl_poll_timeout_atomic(host->base + MSDC_CFG, val,
+				       !(val & MSDC_CFG_RST), 1, 20000);
+	if (ret) {
+		dev_err(host->dev, "controller reset timed out\n");
+		goto out;
+	}
 
 	sdr_set_bits(host->base + MSDC_FIFOCS, MSDC_FIFOCS_CLR);
-	readl_poll_timeout_atomic(host->base + MSDC_FIFOCS, val,
-				  !(val & MSDC_FIFOCS_CLR), 0, 0);
+	ret = readl_poll_timeout_atomic(host->base + MSDC_FIFOCS, val,
+				       !(val & MSDC_FIFOCS_CLR), 1, 20000);
+	if (ret) {
+		dev_err(host->dev, "FIFO clear timed out\n");
+		goto out;
+	}
 
 	val = readl(host->base + MSDC_INT);
 	writel(val, host->base + MSDC_INT);
+out:
+	host->reset_error = ret;
+	return ret;
 }
 
-static void msdc_recover_hw(struct msdc_host *host)
+static int msdc_recover_hw(struct msdc_host *host)
 {
-	/*
-	 * Resetting MSDC_CFG/FIFO is a host-local operation; it does not touch
-	 * eMMC media or its power rails.  LK leaves this controller configured,
-	 * while MT6572 vendor init resets it before CMD1.  Stage A needs the same
-	 * clean command/FIFO state, while retaining its no-mmcblk/no-write policy.
-	 */
-	msdc_reset_hw(host);
+	/* Host-local reset; no card command or power-rail change. */
+	return msdc_reset_hw(host);
 }
 
 static void msdc_cmd_next(struct msdc_host *host,
@@ -1160,11 +1174,24 @@ static int msdc_set_mclk(struct msdc_host *host, unsigned char timing, u32 hz)
 
 	ret = clk_prepare_enable(host->src_clk_cg);
 	if (ret) {
-		sdr_set_bits(host->base + MSDC_CFG, MSDC_CFG_CKPDN);
+		host->clock_error = ret;
+		host->mclk = 0;
+		mmc->actual_clock = 0;
 		sdr_set_bits(host->base + MSDC_INTEN, flags);
 		return ret;
 	}
-	readl_poll_timeout(host->base + MSDC_CFG, val, (val & MSDC_CFG_CKSTB), 0, 0);
+	ret = readl_poll_timeout(host->base + MSDC_CFG, val,
+				 (val & MSDC_CFG_CKSTB), 1, 20000);
+	if (ret) {
+		/* Do not report a clock rate that the controller never reached. */
+		host->clock_error = ret;
+		host->mclk = 0;
+		mmc->actual_clock = 0;
+		sdr_set_bits(host->base + MSDC_INTEN, flags);
+		dev_err(host->dev, "clock stabilization timed out\n");
+		return ret;
+	}
+	host->clock_error = 0;
 	sdr_set_bits(host->base + MSDC_CFG, MSDC_CFG_CKPDN);
 	mmc->actual_clock = sclk;
 	host->mclk = hz;
@@ -1310,6 +1337,13 @@ static inline u32 msdc_cmd_prepare_raw_cmd(struct msdc_host *host,
 	return rawcmd;
 }
 
+/* Called with request_lock held, including every command/data transition. */
+static void msdc_arm_timeout(struct msdc_host *host)
+{
+	host->req_deadline = jiffies + DAT_TIMEOUT;
+	mod_delayed_work(system_percpu_wq, &host->req_timeout, DAT_TIMEOUT);
+}
+
 static void msdc_start_data(struct msdc_host *host, struct mmc_command *cmd,
 		struct mmc_data *data)
 {
@@ -1320,7 +1354,7 @@ static void msdc_start_data(struct msdc_host *host, struct mmc_command *cmd,
 	host->data = data;
 	read = data->flags & MMC_DATA_READ;
 
-	mod_delayed_work(system_percpu_wq, &host->req_timeout, DAT_TIMEOUT);
+	msdc_arm_timeout(host);
 	msdc_dma_setup(host, &host->dma, data);
 	/* Serialize INTEN read/modify/write against SDIO IRQ masking. */
 	spin_lock_irqsave(&host->lock, flags);
@@ -1392,38 +1426,54 @@ static void msdc_track_cmd_data(struct msdc_host *host, struct mmc_command *cmd)
 			 __func__, cmd->opcode, cmd->arg, host->error);
 }
 
+/* request_lock is held; no MMC/core callback may run under this lock. */
 static void msdc_request_done(struct msdc_host *host, struct mmc_request *mrq)
+{
+	unsigned long flags;
+
+	if (WARN_ON(host->mrq != mrq || host->done_mrq))
+		return;
+	cancel_delayed_work(&host->req_timeout);
+	msdc_track_cmd_data(host, mrq->cmd);
+	if (host->error && msdc_recover_hw(host) && !mrq->cmd->error)
+		mrq->cmd->error = -ETIMEDOUT;
+
+	spin_lock_irqsave(&host->lock, flags);
+	sdr_clr_bits(host->base + MSDC_INTEN, cmd_ints_mask | data_ints_mask);
+	spin_unlock_irqrestore(&host->lock, flags);
+	host->cmd = NULL;
+	host->data = NULL;
+	host->mrq = NULL;
+	host->done_mrq = mrq;
+}
+
+static struct mmc_request *msdc_take_done(struct msdc_host *host)
+{
+	struct mmc_request *mrq = host->done_mrq;
+
+	host->done_mrq = NULL;
+	return mrq;
+}
+
+/* Called only after request_lock is released; HSQ may submit synchronously. */
+static void msdc_finish_request(struct msdc_host *host, struct mmc_request *mrq)
 {
 	struct mmc_host *mmc = mmc_from_priv(host);
 	unsigned long flags;
 
-	/*
-	 * No need check the return value of cancel_delayed_work, as only ONE
-	 * path will go here!
-	 */
-	cancel_delayed_work(&host->req_timeout);
-
-	/*
-	 * HSQ finalization can synchronously start the next request, which
-	 * clears host->error. Recover the controller before handing it back.
-	 */
-	msdc_track_cmd_data(host, mrq->cmd);
-	if (host->error)
-		msdc_recover_hw(host);
-
-	/* HSQ unprepares data via the driver's post_req() callback. */
+	if (!mrq)
+		return;
+	if (host->dev_comp->recheck_sdio_irq) {
+		spin_lock_irqsave(&host->lock, flags);
+		msdc_recheck_sdio_irq(host);
+		spin_unlock_irqrestore(&host->lock, flags);
+	}
+	/* HSQ owns post_req() and its asynchronous DMA mapping. */
 	if (host->hsq_en && mmc_hsq_finalize_request(mmc, mrq))
 		return;
-
-	spin_lock_irqsave(&host->lock, flags);
-	host->mrq = NULL;
-	spin_unlock_irqrestore(&host->lock, flags);
-
 	if (mrq->data)
 		msdc_unprepare_data(host, mrq->data);
 	mmc_request_done(mmc, mrq);
-	if (host->dev_comp->recheck_sdio_irq)
-		msdc_recheck_sdio_irq(host);
 }
 
 /* returns true if command is fully handled; returns false otherwise */
@@ -1435,6 +1485,8 @@ static bool msdc_cmd_done(struct msdc_host *host, int events,
 	unsigned long flags;
 	u32 *rsp;
 
+	if (host->mrq != mrq || host->cmd != cmd)
+		return true;
 	if (mrq->sbc && cmd == mrq->cmd &&
 	    (events & (MSDC_INT_ACMDRDY | MSDC_INT_ACMDCRCERR
 				   | MSDC_INT_ACMDTMO)))
@@ -1448,15 +1500,11 @@ static bool msdc_cmd_done(struct msdc_host *host, int events,
 		return done;
 
 	spin_lock_irqsave(&host->lock, flags);
-	done = !host->cmd;
 	host->cmd = NULL;
+	sdr_clr_bits(host->base + MSDC_INTEN, cmd_ints_mask);
 	spin_unlock_irqrestore(&host->lock, flags);
 
-	if (done)
-		return true;
 	rsp = cmd->resp;
-
-	sdr_clr_bits(host->base + MSDC_INTEN, cmd_ints_mask);
 
 	if (cmd->flags & MMC_RSP_PRESENT) {
 		if (cmd->flags & MMC_RSP_136) {
@@ -1579,14 +1627,21 @@ static void msdc_start_command(struct msdc_host *host,
 	WARN_ON(host->cmd);
 	host->cmd = cmd;
 
-	mod_delayed_work(system_percpu_wq, &host->req_timeout, DAT_TIMEOUT);
+	msdc_arm_timeout(host);
+	if (host->reset_error || host->clock_error) {
+		msdc_cmd_done(host, MSDC_INT_CMDTMO, mrq, cmd);
+		return;
+	}
 	if (!msdc_cmd_is_ready(host, mrq, cmd))
 		return;
 
 	if ((readl(host->base + MSDC_FIFOCS) & MSDC_FIFOCS_TXCNT) >> 16 ||
 	    readl(host->base + MSDC_FIFOCS) & MSDC_FIFOCS_RXCNT) {
 		dev_err(host->dev, "TX/RX FIFO non-empty before start of IO. Reset\n");
-		msdc_recover_hw(host);
+		if (msdc_recover_hw(host)) {
+			msdc_cmd_done(host, MSDC_INT_CMDTMO, mrq, cmd);
+			return;
+		}
 	}
 
 	cmd->error = 0;
@@ -1623,9 +1678,9 @@ static void msdc_start_command(struct msdc_host *host,
 static void msdc_cmd_next(struct msdc_host *host,
 		struct mmc_request *mrq, struct mmc_command *cmd)
 {
-	if ((cmd->error && !host->hs400_tuning &&
-	     !(cmd->error == -EILSEQ &&
-	     mmc_op_tuning(cmd->opcode))) ||
+	if (host->reset_error || host->clock_error ||
+	    (cmd->error && !(cmd->error == -EILSEQ &&
+			    (host->hs400_tuning || mmc_op_tuning(cmd->opcode)))) ||
 	    (mrq->sbc && mrq->sbc->error))
 		msdc_request_done(host, mrq);
 	else if (cmd == mrq->sbc)
@@ -1639,9 +1694,20 @@ static void msdc_cmd_next(struct msdc_host *host,
 static void msdc_ops_request(struct mmc_host *mmc, struct mmc_request *mrq)
 {
 	struct msdc_host *host = mmc_priv(mmc);
+	struct mmc_request *done;
+	unsigned long flags;
 
+	/* Mapping touches only this request and need not delay IRQ processing. */
+	if (mrq->data)
+		msdc_prepare_data(host, mrq->data);
+	spin_lock_irqsave(&host->request_lock, flags);
+	if (WARN_ON(host->mrq)) {
+		spin_unlock_irqrestore(&host->request_lock, flags);
+		mrq->cmd->error = -EBUSY;
+		msdc_finish_request(host, mrq);
+		return;
+	}
 	host->error = 0;
-	WARN_ON(!host->hsq_en && host->mrq);
 	host->mrq = mrq;
 
 	/* z1_direct_cid now drives only the BOOTRST card release during probe;
@@ -1649,16 +1715,14 @@ static void msdc_ops_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	 * allowed to reach the host, otherwise the registered mmcblk cannot
 	 * complete any read and the card is reported "unusable". */
 	if (mrq->data) {
-		msdc_prepare_data(host, mrq->data);
 		if (!msdc_data_prepared(mrq->data)) {
-			host->mrq = NULL;
 			/*
 			 * Failed to prepare DMA area, fail fast before
 			 * starting any commands.
 			 */
 			mrq->cmd->error = -ENOSPC;
-			mmc_request_done(mmc_from_priv(host), mrq);
-			return;
+			msdc_request_done(host, mrq);
+			goto out;
 		}
 	}
 
@@ -1671,6 +1735,10 @@ static void msdc_ops_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		msdc_start_command(host, mrq, mrq->sbc);
 	else
 		msdc_start_command(host, mrq, mrq->cmd);
+out:
+	done = msdc_take_done(host);
+	spin_unlock_irqrestore(&host->request_lock, flags);
+	msdc_finish_request(host, done);
 }
 
 static void msdc_pre_req(struct mmc_host *mmc, struct mmc_request *mrq)
@@ -1742,8 +1810,7 @@ static void msdc_data_xfer_done(struct msdc_host *host, u32 events,
 	if (check_data || (stop && stop->error)) {
 		host->data = NULL;
 		/* Leave late errors latched until DMA is idle. */
-		if (mt6572_emmc)
-			sdr_clr_bits(host->base + MSDC_INTEN, data_ints_mask);
+		sdr_clr_bits(host->base + MSDC_INTEN, data_ints_mask);
 	}
 	spin_unlock_irqrestore(&host->lock, flags);
 
@@ -1764,19 +1831,38 @@ static void msdc_data_xfer_done(struct msdc_host *host, u32 events,
 		if (ret)
 			dev_dbg(host->dev, "DMA inactive timed out\n");
 		dma_timeout |= ret != 0;
+		if (ret) {
+			/* A cleared STOP bit alone does not prove bus-master idle. */
+			msdc_recover_hw(host);
+			ret = readl_poll_timeout_atomic(host->base + MSDC_DMA_CFG, val,
+						       !(val & MSDC_DMA_CFG_STS), 1, 20000);
+			if (ret) {
+				/*
+				 * Keep the request and mapping alive while DMA may still
+				 * write memory. Retry a bounded stop from timeout work;
+				 * a permanently wedged engine requires a hardware reset.
+				 */
+				data->error = -ETIMEDOUT;
+				data->bytes_xfered = 0;
+				host->error |= REQ_DAT_ERR;
+				host->data = data;
+				msdc_arm_timeout(host);
+				dev_err_ratelimited(host->dev,
+					"DMA still active after reset; retaining request and mapping\n");
+				return;
+			}
+		}
 
 		if (mt6572_emmc) {
 			val = readl(host->base + MSDC_INT) & completion_events;
 			writel(val, host->base + MSDC_INT);
 			events |= val;
-		} else {
-			sdr_clr_bits(host->base + MSDC_INTEN, data_ints_mask);
 		}
 		dev_dbg(host->dev, "DMA stop\n");
 
 		if ((events & MSDC_INT_XFER_COMPL) && (!stop || !stop->error) &&
-		    (!mt6572_emmc || (!(events & data_errors) && !dma_timeout &&
-				     !data->error))) {
+		    !dma_timeout && !data->error &&
+		    (!mt6572_emmc || !(events & data_errors))) {
 			data->bytes_xfered = data->blocks * data->blksz;
 		} else {
 			dev_dbg(host->dev, "interrupt events: %x\n", events);
@@ -1784,7 +1870,7 @@ static void msdc_data_xfer_done(struct msdc_host *host, u32 events,
 			host->error |= REQ_DAT_ERR;
 			data->bytes_xfered = 0;
 
-			if ((events & MSDC_INT_DATTMO) || (mt6572_emmc && dma_timeout))
+			if ((events & MSDC_INT_DATTMO) || dma_timeout)
 				data->error = -ETIMEDOUT;
 			else if (mt6572_emmc && (events & dma_errors))
 				data->error = -EIO;
@@ -1877,25 +1963,29 @@ static void msdc_request_timeout(struct work_struct *work)
 {
 	struct msdc_host *host = container_of(work, struct msdc_host,
 			req_timeout.work);
+	struct mmc_request *mrq, *done;
+	unsigned long flags, now;
 
-	/* simulate HW timeout status */
-	dev_err(host->dev, "%s: aborting cmd/data/mrq\n", __func__);
-	if (host->mrq) {
-		dev_err(host->dev, "%s: aborting mrq=%p cmd=%d\n", __func__,
-				host->mrq, host->mrq->cmd->opcode);
-		if (host->cmd) {
-			dev_err(host->dev, "%s: aborting cmd=%d\n",
-					__func__, host->cmd->opcode);
-			msdc_cmd_done(host, MSDC_INT_CMDTMO, host->mrq,
-					host->cmd);
-		} else if (host->data) {
-			dev_err(host->dev, "%s: abort data: cmd%d; %d blocks\n",
-					__func__, host->mrq->cmd->opcode,
-					host->data->blocks);
-			msdc_data_xfer_done(host, MSDC_INT_DATTMO, host->mrq,
-					host->data);
-		}
+	spin_lock_irqsave(&host->request_lock, flags);
+	mrq = host->mrq;
+	if (!mrq)
+		goto out;
+	/* A previous callback can wait here while IRQ starts the next stage. */
+	now = jiffies;
+	if (time_before(now, host->req_deadline)) {
+		mod_delayed_work(system_percpu_wq, &host->req_timeout,
+				 host->req_deadline - now);
+		goto out;
 	}
+	dev_err(host->dev, "%s: aborting cmd%d\n", __func__, mrq->cmd->opcode);
+	if (host->cmd)
+		msdc_cmd_done(host, MSDC_INT_CMDTMO, mrq, host->cmd);
+	else if (host->data)
+		msdc_data_xfer_done(host, MSDC_INT_DATTMO, mrq, host->data);
+out:
+	done = msdc_take_done(host);
+	spin_unlock_irqrestore(&host->request_lock, flags);
+	msdc_finish_request(host, done);
 }
 
 static void __msdc_enable_sdio_irq(struct msdc_host *host, int enb)
@@ -1991,45 +2081,52 @@ static irqreturn_t msdc_irq(int irq, void *dev_id)
 	int loops;
 
 	for (loops = 0; loops < 1000; loops++) {
-		struct mmc_request *mrq;
+		struct mmc_request *mrq, *done;
 		struct mmc_command *cmd;
 		struct mmc_data *data;
 		u32 events, event_mask;
 
+		/* Serialize before reading/acking events, not after snapshotting. */
+		spin_lock(&host->request_lock);
 		spin_lock(&host->lock);
 		events = readl(host->base + MSDC_INT);
 		event_mask = readl(host->base + MSDC_INTEN);
 		if ((events & event_mask) & MSDC_INT_SDIOIRQ)
 			__msdc_enable_sdio_irq(host, 0);
-		/* clear interrupts */
-		writel(events & event_mask, host->base + MSDC_INT);
+		/* CQE reports raw error bits alongside its enabled summary bit. */
+		if ((mmc->caps2 & MMC_CAP2_CQE) &&
+		    (events & event_mask & MSDC_INT_CMDQ))
+			writel(events, host->base + MSDC_INT);
+		else
+			writel(events & event_mask, host->base + MSDC_INT);
 
 		mrq = host->mrq;
 		cmd = host->cmd;
 		data = host->data;
 		spin_unlock(&host->lock);
 
-		if ((events & event_mask) & MSDC_INT_SDIOIRQ)
-			sdio_signal_irq(mmc);
-
-		if ((events & event_mask) & MSDC_INT_CDSC) {
-			if (host->internal_cd)
+		if (!(events & (event_mask & ~(MSDC_INT_SDIOIRQ | MSDC_INT_CDSC)))) {
+			spin_unlock(&host->request_lock);
+			if ((events & event_mask) & MSDC_INT_SDIOIRQ)
+				sdio_signal_irq(mmc);
+			if ((events & event_mask & MSDC_INT_CDSC) && host->internal_cd)
 				mmc_detect_change(mmc, msecs_to_jiffies(20));
-			events &= ~MSDC_INT_CDSC;
+			break;
 		}
 
-		if (!(events & (event_mask & ~MSDC_INT_SDIOIRQ)))
-			break;
-
 		if ((mmc->caps2 & MMC_CAP2_CQE) &&
-		    (events & MSDC_INT_CMDQ)) {
+		    (events & event_mask & MSDC_INT_CMDQ)) {
+			spin_unlock(&host->request_lock);
+			if ((events & event_mask) & MSDC_INT_SDIOIRQ)
+				sdio_signal_irq(mmc);
+			if ((events & event_mask & MSDC_INT_CDSC) && host->internal_cd)
+				mmc_detect_change(mmc, msecs_to_jiffies(20));
 			msdc_cmdq_irq(host, events);
-			/* clear interrupts */
-			writel(events, host->base + MSDC_INT);
 			return IRQ_HANDLED;
 		}
 
 		if (!mrq) {
+			spin_unlock(&host->request_lock);
 			dev_err(host->dev,
 				"%s: MRQ=NULL; events=%08X; event_mask=%08X\n",
 				__func__, events, event_mask);
@@ -2043,6 +2140,13 @@ static irqreturn_t msdc_irq(int irq, void *dev_id)
 			msdc_cmd_done(host, events, mrq, cmd);
 		else if (data)
 			msdc_data_xfer_done(host, events, mrq, data);
+		done = msdc_take_done(host);
+		spin_unlock(&host->request_lock);
+		if ((events & event_mask) & MSDC_INT_SDIOIRQ)
+			sdio_signal_irq(mmc);
+		if ((events & event_mask & MSDC_INT_CDSC) && host->internal_cd)
+			mmc_detect_change(mmc, msecs_to_jiffies(20));
+		msdc_finish_request(host, done);
 	}
 	if (loops >= 1000) {
 		/*
@@ -3728,11 +3832,16 @@ static int msdc_drv_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	host = mmc_priv(mmc);
-	host->z1_direct_cid = of_machine_is_compatible("jbo,z1");
 	ret = mmc_of_parse(mmc);
 	if (ret)
 		return ret;
 
+	/* The LK handoff workaround belongs to eMMC, never the TF/SD host. */
+	host->z1_direct_cid = of_machine_is_compatible("jbo,z1") &&
+		(mmc->caps & MMC_CAP_NONREMOVABLE) &&
+		(mmc->caps2 & MMC_CAP2_NO_SD) &&
+		(mmc->caps2 & MMC_CAP2_NO_SDIO) &&
+		of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6572-mmc");
 	if (host->z1_direct_cid) {
 		/*
 		 * The Z1 eMMC is powered by the fixed MT6323 VEMC LDO (~3.0 V)
@@ -3893,6 +4002,7 @@ static int msdc_drv_probe(struct platform_device *pdev)
 	msdc_init_gpd_bd(host, &host->dma);
 	INIT_DELAYED_WORK(&host->req_timeout, msdc_request_timeout);
 	spin_lock_init(&host->lock);
+	spin_lock_init(&host->request_lock);
 
 	platform_set_drvdata(pdev, mmc);
 	ret = msdc_ungate_clock(host);
@@ -3901,6 +4011,10 @@ static int msdc_drv_probe(struct platform_device *pdev)
 		goto release_mem;
 	}
 	msdc_init_hw(host);
+	if (host->reset_error) {
+		ret = host->reset_error;
+		goto release;
+	}
 
 	if (host->z1_direct_cid) {
 		/*
@@ -3922,7 +4036,9 @@ static int msdc_drv_probe(struct platform_device *pdev)
 		 * state).  Set it explicitly before mmc_add_host().
 		 */
 		msdc_set_buswidth(host, MMC_BUS_WIDTH_1);
-		msdc_set_mclk(host, MMC_TIMING_LEGACY, Z1_DIAG_MAX_CLOCK_HZ);
+		ret = msdc_set_mclk(host, MMC_TIMING_LEGACY, Z1_DIAG_MAX_CLOCK_HZ);
+		if (ret)
+			goto release;
 
 		/*
 		 * Pre-warm CMD1: poll until the eMMC leaves its post-BOOTRST
@@ -4020,19 +4136,22 @@ static void msdc_drv_remove(struct platform_device *pdev)
 		return;
 	host = mmc_priv(mmc);
 
-	if (host->z1_direct_cid) {
-		platform_set_drvdata(pdev, NULL);
-		if (!host->z1_frozen)
-			msdc_z1_freeze(host, false);
-		return;
-	}
-
 	pm_runtime_get_sync(host->dev);
 
-	platform_set_drvdata(pdev, NULL);
+	/*
+	 * All successfully probed hosts, including Z1, are registered with MMC.
+	 * Drain the core before stopping timeout recovery or freeing DMA state.
+	 * A permanently active DMA engine deliberately keeps removal blocked;
+	 * returning here would free memory that hardware can still write.
+	 */
 	mmc_remove_host(mmc);
+	cancel_delayed_work_sync(&host->req_timeout);
 	msdc_deinit_hw(host);
+	synchronize_irq(host->irq);
+	platform_set_drvdata(pdev, NULL);
 	msdc_gate_clock(host);
+	if (host->z1_direct_cid)
+		msdc_z1_disable_sys_clk(host);
 
 	pm_runtime_disable(host->dev);
 	pm_runtime_put_noidle(host->dev);
