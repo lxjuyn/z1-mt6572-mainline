@@ -42,7 +42,7 @@
  *      interrupts property; the mt6397 MFD irq domain is linear and its
  *      default xlate takes specifier[0] as hwirq, so <10 IRQ_TYPE_LEVEL_HIGH>
  *      resolves to hwirq 10.
- *   2. A 2 Hz polling work as a belt-and-braces fallback (the RGS bit is
+ *   2. Polling every 2 s as a fallback (the RGS bit is
  *      live hardware comparator output; polling alone still yields correct
  *      online state, just with up to ~2 s latency).
  *
@@ -71,14 +71,13 @@
  *     CHR_CON13 EN=0, CHR_CON0 CSDAC_EN/CHR_EN=0, CHR_CON23 HWCV_EN=0.
  *
  * Safety rails: CV 4.2 V + HW VBAT_OV 4.3 V + WDT kept armed + 450 mA
- * start current (USB-port conservative) + software temperature gate with
- * an uncalibrated-sensor escape: battery TEMP in 0..500 (0.1 degC) gates
- * normally, an unreadable TEMP means NOT charging (fail-safe), and a TEMP
- * reading far outside that window is not a temperature at all (gab feeds
- * the NTC divider in microVolts -- board-measured 1337000) so charging is
- * allowed under the hardware rails with a warning.  Suspend will stop the
- * feed and thus charging after 4 s -- acceptable for now, revisit if
- * autosuspend ever bites on this device.
+ * start current (USB-port conservative). Unreadable or out-of-range TEMP
+ * blocks charging. The battery provider currently reports a fixed 25 C;
+ * real NTC calibration and temperature protection are still unverified.
+ * RGS input/battery overvoltage, missing battery, and an unexpected hardware
+ * charge stop latch until USB removal; polling must not override a HW stop.
+ * Suspend can stop the feed: watchdog expiry stops charging, requiring
+ * unplug/replug. There is no suspend charging guarantee in this driver.
  */
 
 #include <linux/workqueue.h>
@@ -87,6 +86,8 @@
 #include <linux/of_irq.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/mfd/mt6323/registers.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -112,6 +113,7 @@
 #define Z1_CHR_CON0_VCDT_HV_EN		BIT(0)
 #define Z1_CHR_CON0_CSDAC_EN		BIT(3)
 #define Z1_CHR_CON0_CHR_EN		BIT(4)
+#define Z1_CHR_CON0_VCDT_HV_DET		BIT(7)
 #define Z1_CHR_CON2_VBAT_CV_EN		BIT(1)
 #define Z1_CHR_CON2_CS_EN		BIT(3)
 #define Z1_CHR_CON3_VBAT_CV_VTH_MASK	0x1f	/* [4:0], idx0 = 4.2 V */
@@ -119,8 +121,10 @@
 #define Z1_CHR_CON6_VBAT_OV_EN		BIT(0)
 #define Z1_CHR_CON6_VBAT_OV_VTH_MASK	0x7	/* [3:1], 1 = 4.3 V */
 #define Z1_CHR_CON6_VBAT_OV_VTH_SHIFT	1
+#define Z1_CHR_CON6_VBAT_OV_DET		BIT(6)
 #define Z1_CHR_CON7_BATON_EN		BIT(0)
 #define Z1_CHR_CON7_BATON_HT_EN		BIT(1)	/* vendor writes 0 */
+#define Z1_CHR_CON7_BATON_UNDET		BIT(12)
 #define Z1_CHR_CON10_PCHR_FLAG_EN	BIT(4)
 #define Z1_CHR_CON13_CHRWDT_TD_MASK	0xf	/* [3:0], 0 = 4 s */
 #define Z1_CHR_CON13_CHRWDT_EN		BIT(4)
@@ -148,25 +152,19 @@
 #define Z1_CS_VTH_450MA			12	/* CS_VTH idx12 = 450 mA */
 #define Z1_VBAT_OV_VTH_4V3		1	/* vendor: 4.3 V */
 
-/* Battery temperature gate against the battery psy TEMP property (ABI
- * unit: tenths of degC).  Board-measured reality (workflow review
- * 2026-11-01, source-reproduced): gab TEMP is fed the BAT_TEMP AUXADC
- * channel through the same *1000 path as VOLTAGE, so it reports the raw
- * NTC divider voltage in microVolts (1337000 = 1337 mV on board), NOT a
- * temperature -- no calibrated NTC table exists for this pack yet.  So:
- *   in 0..500 window         -> gate applies normally
- *   read fails / no psy      -> fail-safe: no charge
- *   reads but value > window -> uncalibrated sensor, not a temperature:
- *     allow charging (hardware rails are the safety net: CV 4.2 V,
- *     HW VBAT_OV 4.3 V, 4 s watchdog, 450 mA) and warn.
- * NTC calibration + real software gate is deferred to a later round. */
+/* TEMP uses tenths of a degree C. Never reinterpret an out-of-range value
+ * as permission to charge: it may be a real hot/cold pack or invalid units.
+ * The current battery provider's fixed TEMP=250 is not a measured thermal
+ * safeguard. NTC calibration remains separate, pending board evidence.
+ */
 #define Z1_TEMP_MIN			0	/* 0 degC */
 #define Z1_TEMP_MAX			500	/* 50.0 degC */
 
 enum z1_temp_gate {
 	Z1_TEMP_OK = 0,		/* in window: gate verdict applies */
 	Z1_TEMP_NO_SENSOR,	/* unreadable: fail-safe, no charge */
-	Z1_TEMP_UNCALIBRATED,	/* not a temperature: charge, hardware rails only */
+	Z1_TEMP_COLD,
+	Z1_TEMP_HOT,
 };
 
 /* Name of the generic-adc-battery psy on this device (board-verified:
@@ -174,6 +172,12 @@ enum z1_temp_gate {
 #define Z1_BATTERY_PSY_NAME		"battery"
 
 #define Z1_CHARGER_POLL_MS		2000
+#define Z1_CHARGER_WDT_WARN_MS		3000
+
+#define Z1_FAULT_INPUT_OV			BIT(0)
+#define Z1_FAULT_BATTERY_OV		BIT(1)
+#define Z1_FAULT_BATTERY_ABSENT		BIT(2)
+#define Z1_FAULT_HW_STOP			BIT(3)
 
 /* AUXADC VCDT: IIO_VOLTAGE processed value is millivolts (the auxadc
  * provider's scale is 1800 mV / 2^15 raw, mt6323-auxadc.c
@@ -201,7 +205,12 @@ struct z1_charger {
 	bool disable_pending;		/* stop/cleanup must complete before enabling */
 	bool stopping;			/* remove/shutdown: never enable again */
 	bool ready;			/* inherited charge state has been handled */
-	bool uncal_warned;		/* TEMP gate: uncalibrated warning shown */
+	unsigned int fault_latched;	/* reset only on a successful offline read */
+	int last_error;			/* latest control/status bus failure */
+	int temp_gate;			/* last battery TEMP verdict */
+	bool have_wdt_timestamp;
+	u64 last_wdt_ms;
+	u64 max_wdt_gap_ms;
 	/* serialize regmap access from irq thread + poll work */
 	struct mutex lock;
 };
@@ -210,6 +219,63 @@ static const char *const z1_charger_psy_name = "usb"; /* std name so the A9 heal
 
 static void z1_charger_apply(struct z1_charger *chg, bool online);
 static int z1_charger_disable(struct z1_charger *chg);
+
+/* These RGS bits are defined in vendor upmu_hw.h / upmu_common.c, and used
+ * by mt6323-charger.c in FuQuan233's 990c5fc2207f. CHRSTATUS aliases are
+ * diagnostic only. A bus error is not evidence that a comparator is clear.
+ */
+static int z1_charger_check_faults(struct z1_charger *chg, unsigned int *c0)
+{
+	unsigned int c6 = 0, c7 = 0, old_faults = chg->fault_latched;
+	int ret;
+
+	ret = regmap_read(chg->regmap, MT6323_CHR_CON0, c0);
+	if (ret)
+		goto read_error;
+	if (*c0 & Z1_CHR_CON0_VCDT_HV_DET)
+		chg->fault_latched |= Z1_FAULT_INPUT_OV;
+	ret = regmap_read(chg->regmap, MT6323_CHR_CON6, &c6);
+	if (ret)
+		goto read_error;
+	if (c6 & Z1_CHR_CON6_VBAT_OV_DET)
+		chg->fault_latched |= Z1_FAULT_BATTERY_OV;
+	ret = regmap_read(chg->regmap, MT6323_CHR_CON7, &c7);
+	if (ret)
+		goto read_error;
+	chg->last_error = 0;
+	/* A disabled BATON detector has no usable absence verdict. Enable
+	 * checks again after hw_init enables it, before setting CHR_EN.
+	 */
+	if ((c7 & (Z1_CHR_CON7_BATON_EN | Z1_CHR_CON7_BATON_UNDET)) ==
+	    (Z1_CHR_CON7_BATON_EN | Z1_CHR_CON7_BATON_UNDET))
+		chg->fault_latched |= Z1_FAULT_BATTERY_ABSENT;
+	if (chg->fault_latched & ~old_faults)
+		dev_err(chg->dev,
+			"charge fault 0x%x latched until unplug: CON0=%04x CON6=%04x CON7=%04x\n",
+			chg->fault_latched, *c0, c6, c7);
+	return chg->fault_latched ? -EPERM : 0;
+
+read_error:
+	chg->last_error = ret;
+	dev_err_ratelimited(chg->dev, "charge fault-status read failed: %d\n", ret);
+	return ret;
+}
+
+static void z1_charger_record_feed(struct z1_charger *chg)
+{
+	u64 now = div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC);
+	u64 gap = chg->have_wdt_timestamp ? now - chg->last_wdt_ms : 0;
+
+	if (gap > chg->max_wdt_gap_ms)
+		chg->max_wdt_gap_ms = gap;
+	if (gap >= Z1_CHARGER_WDT_WARN_MS)
+		dev_warn_ratelimited(chg->dev,
+			"late charge-watchdog feed: gap=%llu ms max=%llu ms (timeout 4000 ms)\n",
+			(unsigned long long)gap,
+			(unsigned long long)chg->max_wdt_gap_ms);
+	chg->last_wdt_ms = now;
+	chg->have_wdt_timestamp = true;
+}
 
 static int z1_charger_read_online(struct z1_charger *chg, bool *online)
 {
@@ -235,9 +301,12 @@ static bool z1_charger_update(struct z1_charger *chg)
 
 	ret = z1_charger_read_online(chg, &online);
 	if (ret) {
-		dev_err(chg->dev, "RGS_CHRDET read failed: %d\n", ret);
-		if (chg->disable_pending)
+		chg->last_error = ret;
+		dev_err_ratelimited(chg->dev, "RGS_CHRDET read failed: %d\n", ret);
+		if (chg->charging || chg->disable_pending)
 			z1_charger_disable(chg);
+		if (was_charging != chg->charging)
+			power_supply_changed(chg->psy);
 		return false;
 	}
 
@@ -406,6 +475,9 @@ static int z1_charger_enable(struct z1_charger *chg)
 	unsigned int c0 = 0, c8;
 	int i, ret;
 
+	ret = z1_charger_check_faults(chg, &c0);
+	if (ret)
+		return ret;
 	ret = z1_charger_hw_init(chg);
 	if (ret)
 		return ret;
@@ -459,6 +531,14 @@ static int z1_charger_enable(struct z1_charger *chg)
 				  Z1_CHR_CON10_PCHR_FLAG_EN);
 	if (ret)
 		return ret;
+	/* hw_init enabled BATON; recheck live faults before the first master
+	 * enable, including a fault arriving while setpoints were programmed.
+	 */
+	ret = z1_charger_check_faults(chg, &c0);
+	if (ret)
+		return ret;
+	if (!(c0 & BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT)))
+		return -ENODEV;
 	ret = regmap_update_bits(map, MT6323_CHR_CON0,
 				  Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN,
 				  Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN);
@@ -467,9 +547,11 @@ static int z1_charger_enable(struct z1_charger *chg)
 
 	/* Every retry has a readback, including the final master write. */
 	for (i = 0; i < 3; i++) {
-		ret = regmap_read(map, MT6323_CHR_CON0, &c0);
+		ret = z1_charger_check_faults(chg, &c0);
 		if (ret)
 			return ret;
+		if (!(c0 & BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT)))
+			return -ENODEV;
 		if ((c0 & (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) ==
 		    (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN))
 			break;
@@ -489,6 +571,7 @@ static int z1_charger_enable(struct z1_charger *chg)
 		dev_info(chg->dev,
 			 "charging ENABLED (CV 4.2V CC 450mA): CHR_CON0=0x%04x CHR_CON8(CSDAC)=0x%04x\n",
 			 c0, c8);
+	z1_charger_record_feed(chg);
 	return 0;
 }
 
@@ -524,6 +607,7 @@ static int z1_charger_disable(struct z1_charger *chg)
 	if (ret)
 		goto out;
 	chg->disable_pending = false;
+	chg->have_wdt_timestamp = false;
 	dev_info(chg->dev, "charging DISABLED (read back)\n");
 out:
 	if (ret)
@@ -564,6 +648,7 @@ static int z1_charger_feed_wdt(struct z1_charger *chg)
 				  Z1_CHR_CON15_CHRWDT_FLAG_WR);
 	if (ret)
 		return ret;
+	z1_charger_record_feed(chg);
 	return ret;
 }
 
@@ -584,7 +669,7 @@ static enum z1_temp_gate z1_charger_temp_check(struct z1_charger *chg,
 	*temp = val.intval;
 	if (*temp >= Z1_TEMP_MIN && *temp <= Z1_TEMP_MAX)
 		return Z1_TEMP_OK;
-	return Z1_TEMP_UNCALIBRATED;
+	return *temp < Z1_TEMP_MIN ? Z1_TEMP_COLD : Z1_TEMP_HOT;
 }
 
 static void z1_charger_probe_handoff(struct z1_charger *chg, int read_ret,
@@ -615,27 +700,37 @@ static void z1_charger_probe_handoff(struct z1_charger *chg, int read_ret,
 	z1_charger_disable(chg);
 }
 
-static void z1_charger_heartbeat(struct z1_charger *chg)
+static void z1_charger_heartbeat(struct z1_charger *chg, unsigned int c0)
 {
-	unsigned int c0;
+	int ret;
 
-	/* A 4 s watchdog expiry can clear CHR_EN between 2 s poll ticks. */
-	if (regmap_read(chg->regmap, MT6323_CHR_CON0, &c0)) {
-		chg->disable_pending = true;
-		return;
-	}
+	if (!(c0 & BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT)))
+		goto stop;
+	/* A hardware cutoff (including watchdog expiry) must not be silently
+	 * restarted on the next poll. A successful unplug read clears the latch.
+	 */
 	if ((c0 & (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) !=
 	    (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) {
-		chg->disable_pending = true;
-		return;
+		chg->fault_latched |= Z1_FAULT_HW_STOP;
+		dev_err_ratelimited(chg->dev,
+			"unexpected hardware charge stop latched until unplug: CON0=%04x\n", c0);
+		goto stop;
 	}
 
 	/* Already enabled: heartbeat.  If the feed ever fails repeatedly
 	 * the 4 s watchdog cuts charging by itself (safe direction). */
-	if (z1_charger_feed_wdt(chg)) {
+	ret = z1_charger_feed_wdt(chg);
+	if (ret) {
+		chg->last_error = ret;
 		dev_err_ratelimited(chg->dev, "watchdog feed failed\n");
-		chg->disable_pending = true;
+		goto stop;
 	}
+	return;
+stop:
+	/* Do not feed after a failed stop: leave the armed watchdog as the
+	 * final cutoff if register access cannot clear the master bits.
+	 */
+	z1_charger_disable(chg);
 }
 
 /* Called with chg->lock held, once per poll tick (2 s).  Applies the
@@ -644,6 +739,7 @@ static void z1_charger_heartbeat(struct z1_charger *chg)
  * path when the charger leaves or the gate says no. */
 static void z1_charger_apply(struct z1_charger *chg, bool online)
 {
+	unsigned int c0;
 	int temp = INT_MIN;
 
 	if (chg->stopping)
@@ -655,6 +751,18 @@ static void z1_charger_apply(struct z1_charger *chg, bool online)
 	if (!online) {
 		if (chg->charging)
 			z1_charger_disable(chg);
+		/* Caller obtained online=false from a successful CHRDET read. */
+		chg->fault_latched = 0;
+		return;
+	}
+	if (chg->fault_latched) {
+		if (chg->charging)
+			z1_charger_disable(chg);
+		return;
+	}
+	if (z1_charger_check_faults(chg, &c0)) {
+		if (chg->charging)
+			z1_charger_disable(chg);
 		return;
 	}
 
@@ -663,36 +771,28 @@ static void z1_charger_apply(struct z1_charger *chg, bool online)
 		if (!chg->bat_psy) {
 			/* Keep active LK handoff charging fed while battery psy probes. */
 			if (chg->charging)
-				z1_charger_heartbeat(chg);
+				z1_charger_heartbeat(chg, c0);
 			return;
 		}
 	}
 
-	switch (z1_charger_temp_check(chg, &temp)) {
+	chg->temp_gate = z1_charger_temp_check(chg, &temp);
+	switch (chg->temp_gate) {
 	case Z1_TEMP_NO_SENSOR:
-		chg->uncal_warned = false;
+	case Z1_TEMP_COLD:
+	case Z1_TEMP_HOT:
 		if (chg->charging) {
 			dev_warn_ratelimited(chg->dev,
-					     "battery temp unreadable, stopping charge\n");
+				"battery temperature gate=%d TEMP=%d, stopping charge\n",
+				chg->temp_gate, temp);
 			z1_charger_disable(chg);
 		} else {
 			dev_dbg(chg->dev,
-				"battery temp unreadable, not charging\n");
+				"battery temperature gate=%d TEMP=%d, not charging\n",
+				chg->temp_gate, temp);
 		}
 		return;
-	case Z1_TEMP_UNCALIBRATED:
-		/* Not a calibrated temperature (NTC mV*1000 as-is).  Charge
-		 * under hardware rails; flag the condition once per
-		 * streak, not every 2 s poll. */
-		if (!chg->uncal_warned) {
-			dev_warn(chg->dev,
-			     "battery TEMP %d is uncalibrated (not 0.1C units); charging under HW rails only\n",
-			     temp);
-			chg->uncal_warned = true;
-		}
-		break;
 	case Z1_TEMP_OK:
-		chg->uncal_warned = false;
 		break;
 	}
 
@@ -712,7 +812,7 @@ static void z1_charger_apply(struct z1_charger *chg, bool online)
 		return;
 	}
 
-	z1_charger_heartbeat(chg);
+	z1_charger_heartbeat(chg, c0);
 }
 
 static int z1_charger_get_property(struct power_supply *psy,
