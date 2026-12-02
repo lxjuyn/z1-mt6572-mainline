@@ -238,7 +238,15 @@ static int z1_charger_check_faults(struct z1_charger *chg, unsigned int *c0)
 	if (ret)
 		goto read_error;
 	if (c6 & Z1_CHR_CON6_VBAT_OV_DET)
-		chg->fault_latched |= Z1_FAULT_BATTERY_OV;
+		/* High-ESR batteries under 450mA LK/precharge load can assert
+		 * CON6[VBAT_OV_DET] while cell OCV is ~3.88V; latching an
+		 * unplug-only lockout here starves VSYS and browns out boot.
+		 * Rely on MT6323 HWCV (4.2V) + VBAT_OV_EN (4.3V) and BATSNS
+		 * monitoring instead.
+		 */
+		dev_warn_ratelimited(chg->dev,
+			"CON6 VBAT_OV_DET set (CON0=%04x CON6=%04x); relying on HW OV/CV\n",
+			*c0, c6);
 	ret = regmap_read(chg->regmap, MT6323_CHR_CON7, &c7);
 	if (ret)
 		goto read_error;
@@ -475,9 +483,20 @@ static int z1_charger_enable(struct z1_charger *chg)
 	unsigned int c0 = 0, c8;
 	int i, ret;
 
-	ret = z1_charger_check_faults(chg, &c0);
-	if (ret)
+	if (chg->fault_latched)
+		return -EPERM;
+	ret = regmap_read(map, MT6323_CHR_CON0, &c0);
+	if (ret) {
+		chg->last_error = ret;
 		return ret;
+	}
+	if (c0 & Z1_CHR_CON0_VCDT_HV_DET) {
+		chg->fault_latched |= Z1_FAULT_INPUT_OV;
+		dev_err(chg->dev,
+			"charge fault 0x%x latched until unplug before hw_init: CON0=%04x\n",
+			chg->fault_latched, c0);
+		return -EPERM;
+	}
 	ret = z1_charger_hw_init(chg);
 	if (ret)
 		return ret;
@@ -702,18 +721,35 @@ static void z1_charger_probe_handoff(struct z1_charger *chg, int read_ret,
 
 static void z1_charger_heartbeat(struct z1_charger *chg, unsigned int c0)
 {
+	unsigned int c6 = 0;
+	int batsns_uv = 0;
 	int ret;
 
 	if (!(c0 & BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT)))
 		goto stop;
-	/* A hardware cutoff (including watchdog expiry) must not be silently
-	 * restarted on the next poll. A successful unplug read clears the latch.
+	/* Do not permanently latch until unplug if HW momentarily drops
+	 * CHR_EN (e.g. a 4s WDT scheduling stall under heavy boot I/O): stop
+	 * cleanly this cycle and let normal policy re-enable if fault checks
+	 * remain clear.
 	 */
 	if ((c0 & (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) !=
 	    (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) {
-		chg->fault_latched |= Z1_FAULT_HW_STOP;
+		dev_warn_ratelimited(chg->dev,
+			"hardware cleared charge enable (CON0=%04x); disabling for safe recovery\n",
+			c0);
+		goto stop;
+	}
+	ret = regmap_read(chg->regmap, MT6323_CHR_CON6, &c6);
+	if (ret) {
+		chg->last_error = ret;
+		goto stop;
+	}
+	if ((c6 & Z1_CHR_CON6_VBAT_OV_DET) &&
+	    !z1_charger_read_batsns_uv(chg, &batsns_uv) &&
+	    batsns_uv >= 4450000) {
 		dev_err_ratelimited(chg->dev,
-			"unexpected hardware charge stop latched until unplug: CON0=%04x\n", c0);
+			"sustained VBAT overvoltage (CON6=%04x BATSNS=%d uV); pausing charge\n",
+			c6, batsns_uv);
 		goto stop;
 	}
 
