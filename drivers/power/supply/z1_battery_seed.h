@@ -4,7 +4,7 @@
 
 #include "z1_battery_ui.h"
 
-#define Z1_BOOT_OCV_CHARGER_OFFSET_MV 200
+#define Z1_BOOT_OCV_CHARGER_OFFSET_MV 300
 
 /* ADC8 is a 15-bit PCHR wakeup latch, not a live terminal sample.
  * Apply the stock charger offset once. Compare with a separate live
@@ -32,8 +32,11 @@ static inline bool z1_seed_agrees(int ocv_mv, int live_mv, int ocv_soc, int live
 {
 	int dv = ocv_mv - live_mv, delta = ocv_soc - live_soc;
 
+	/* Allow up to 280 mV of boot load sag below the pre-load ADC8 latch
+	 * on a high-internal-resistance cell (~700 mOhm).
+	 */
 	return ocv_mv >= 3000 && ocv_mv <= 4350 &&
-		dv >= -90 && dv <= 90 && delta >= -30 && delta <= 30 &&
+		dv >= -90 && dv <= 280 && delta >= -30 && delta <= 30 &&
 		(ocv_soc != 100 || live_soc >= 90);
 }
 
@@ -54,6 +57,12 @@ static inline int z1_battery_seed_soc(int voltage_soc, int rtc_soc,
 	int voltage_delta = batsns_mv - ocv_mv;
 
 	if (!z1_battery_rtc_valid(rtc_soc)) {
+		/* Prefer the validated pre-load ADC8 OCV over transient boot
+		 * load sag in batsns_mv so flashing/RTC loss does not clamp
+		 * a mid/low battery straight down to 1%.
+		 */
+		if (ocv_mv > Z1_UI_LOW_MV && voltage_soc > 1)
+			return voltage_soc;
 		if (batsns_mv <= Z1_UI_ZERO_MV)
 			return 0;
 		if (batsns_mv <= Z1_UI_LOW_MV || (!voltage_soc && supplied))
