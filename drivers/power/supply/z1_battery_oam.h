@@ -11,7 +11,7 @@
 #include <stdbool.h>
 #endif
 
-#define Z1_OAM_QMAX_MAH		800
+#define Z1_OAM_QMAX_MAH		1200
 #define Z1_OAM_SWEEP_SECONDS	10
 #define Z1_OAM_D5_SWEEPS	7
 /* A new voltage sample cannot represent an arbitrarily long gap. */

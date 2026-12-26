@@ -16,6 +16,8 @@
 struct z1_battery_ui {
 	int capacity;
 	unsigned int down_sweeps;
+	unsigned int supplied_sweeps;
+	int supplied_target;
 	bool initialized;
 	unsigned int low_sweeps, zero_sweeps, recovery_sweeps;
 	bool low_confirmed, zero_confirmed, recovery_limited;
@@ -24,6 +26,7 @@ struct z1_battery_ui {
 /* A failed sweep breaks confirmation, but cannot establish recovery. */
 static inline void z1_battery_ui_sample_failed(struct z1_battery_ui *ui)
 {
+	ui->supplied_sweeps = 0;
 	ui->low_sweeps = ui->zero_sweeps = ui->recovery_sweeps = 0;
 }
 
@@ -35,6 +38,18 @@ static inline int z1_battery_ui_update(struct z1_battery_ui *ui, int raw_soc,
 	if (!ui->initialized) {
 		ui->capacity = raw_soc;
 		ui->initialized = true;
+	}
+
+	/* A plugged-in device may still be discharging. Only release a
+	 * stale high UI after five minutes at the same lower OAM target.
+	 * A changing estimate, failed sweep or cable transition restarts
+	 * the wait. Keep the existing independent low-voltage path.
+	 */
+	if (!supplied || vbat_mv <= Z1_UI_LOW_MV || ui->low_confirmed ||
+	    ui->recovery_limited || raw_soc >= ui->capacity ||
+	    raw_soc != ui->supplied_target) {
+		ui->supplied_sweeps = 0;
+		ui->supplied_target = raw_soc;
 	}
 
 	/*
@@ -90,18 +105,30 @@ static inline int z1_battery_ui_update(struct z1_battery_ui *ui, int raw_soc,
 	}
 	ui->recovery_limited = false;
 
-	/* Cable presence alone does not establish charge termination. */
-	(void)supplied;
-
+	/*
+	 * Monotonic SOC lock against charger/load interference:
+	 * - While supplied, ignore short-lived decreases.
+	 * - While discharging (!supplied), never jump displayed UI % upward.
+	 */
 	if (ui->capacity > raw_soc && ui->capacity > 1) {
-		if (ui->down_sweeps == Z1_UI_DOWN_HOLD_SWEEPS) {
+		if (supplied) {
+			if (vbat_mv > Z1_UI_LOW_MV && ++ui->supplied_sweeps >= 31) {
+				ui->capacity--;
+				ui->supplied_sweeps = 0;
+			}
+			ui->down_sweeps = 0;
+		} else if (ui->down_sweeps == Z1_UI_DOWN_HOLD_SWEEPS) {
 			ui->capacity--;
 			ui->down_sweeps = 0;
 		} else {
 			ui->down_sweeps++;
 		}
+	} else if (raw_soc > ui->capacity) {
+		if (supplied) {
+			ui->capacity = raw_soc > 0 ? raw_soc : 1;
+		}
+		ui->down_sweeps = 0;
 	} else {
-		ui->capacity = raw_soc > 0 ? raw_soc : 1;
 		ui->down_sweeps = 0;
 	}
 

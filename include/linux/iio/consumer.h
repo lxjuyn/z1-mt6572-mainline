@@ -237,6 +237,8 @@ int iio_read_channel_average_raw(struct iio_channel *chan, int *val);
  * do the appropriate transformation.
  */
 int iio_read_channel_processed(struct iio_channel *chan, int *val);
+int iio_read_channel_processed_pair(struct iio_channel *a, struct iio_channel *b,
+				    int *first, int *second);
 
 /**
  * iio_read_channel_processed_scale() - read and scale a processed value

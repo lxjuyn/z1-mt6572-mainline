@@ -722,15 +722,9 @@ int iio_read_channel_offset(struct iio_channel *chan, int *val, int *val2)
 }
 EXPORT_SYMBOL_GPL(iio_read_channel_offset);
 
-int iio_read_channel_processed_scale(struct iio_channel *chan, int *val,
-				     unsigned int scale)
+static int iio_processed_locked(struct iio_channel *chan, int *val, unsigned int scale)
 {
-	struct iio_dev_opaque *iio_dev_opaque = to_iio_dev_opaque(chan->indio_dev);
 	int ret, pval, pval2;
-
-	guard(mutex)(&iio_dev_opaque->info_exist_lock);
-	if (!chan->indio_dev->info)
-		return -ENODEV;
 
 	if (iio_channel_has_info(chan->channel, IIO_CHAN_INFO_PROCESSED)) {
 		ret = iio_channel_read(chan, &pval, &pval2,
@@ -748,7 +742,36 @@ int iio_read_channel_processed_scale(struct iio_channel *chan, int *val,
 							     scale);
 	}
 }
+int iio_read_channel_processed_scale(struct iio_channel *chan, int *val,
+				     unsigned int scale)
+{
+	struct iio_dev_opaque *iio_dev_opaque = to_iio_dev_opaque(chan->indio_dev);
+
+	guard(mutex)(&iio_dev_opaque->info_exist_lock);
+	if (!chan->indio_dev->info)
+		return -ENODEV;
+
+	return iio_processed_locked(chan, val, scale);
+}
 EXPORT_SYMBOL_GPL(iio_read_channel_processed_scale);
+
+/* Two sequential conversions under one IIO consumer lock. This prevents
+ * unrelated kernel consumers from taking a conversion between the two.
+ * No promise of simultaneous hardware sampling. */
+int iio_read_channel_processed_pair(struct iio_channel *a, struct iio_channel *b,
+				    int *first, int *second)
+{
+	int ret;
+
+	if (a->indio_dev != b->indio_dev)
+		return -EINVAL;
+	guard(mutex)(&to_iio_dev_opaque(a->indio_dev)->info_exist_lock);
+	if (!a->indio_dev->info)
+		return -ENODEV;
+	ret = iio_processed_locked(a, first, 1);
+	return ret ? ret : iio_processed_locked(b, second, 1);
+}
+EXPORT_SYMBOL_GPL(iio_read_channel_processed_pair);
 
 int iio_read_channel_processed(struct iio_channel *chan, int *val)
 {

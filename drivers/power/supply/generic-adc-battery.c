@@ -27,11 +27,18 @@
 #include "z1_battery_profile.h"
 #include "z1_battery_seed.h"
 #include "z1_battery_ui.h"
+#include "z1_soc_recovery.h"
 
 #define JITTER_DEFAULT 10 /* hope 10ms is enough */
 #define Z1_OAM_START_SAMPLES	5
 #define Z1_OAM_RUN_SAMPLES	15
 #define Z1_OAM_ERROR_REPORT_SECONDS	60
+
+extern int __weak z1_charger_get_relaxed_ocv_uv(u64 *seq_out);
+int __weak z1_charger_get_relaxed_ocv_uv(u64 *seq_out)
+{
+	return -ENODATA;
+}
 
 enum gab_chan_type {
 	GAB_VOLTAGE = 0,
@@ -53,6 +60,7 @@ static const char *const gab_chan_name[] = {
 };
 
 struct gab {
+	u32 design_uah;
 	struct power_supply *psy;
 	struct power_supply_desc psy_desc;
 	struct iio_channel *channel[GAB_MAX_CHAN_TYPE];
@@ -66,6 +74,8 @@ struct gab {
 	int last_capacity;	/* -1 unknown */
 	bool has_capacity;
 	bool use_oam;
+	int health;
+	int temp;
 	struct iio_channel *boot_ocv;
 	struct nvmem_cell *rtc_fg;
 	int rtc_soc;
@@ -79,6 +89,12 @@ struct gab {
 	struct z1_oam_state oam;
 	struct z1_battery_ui ui;
 	u64 oam_sample_s;
+	u64 last_relaxed_seq;
+	struct z1_soc_check check;
+	struct z1_sleep_gauge sleep_gauge;
+	u64 suspend_s;
+	unsigned int asleep_s;
+	int spread_mv;
 	/* Diagnostic state owned only by oam_work; not a new capacity policy. */
 	u64 oam_last_success_s;
 	u64 oam_last_error_report_s;
@@ -180,7 +196,7 @@ static int gab_capacity_lookup(struct gab *adc_bat, int voltage_uv, int *pct)
 
 static int gab_z1_sample_vbat(struct gab *adc_bat, int count, int *mv)
 {
-	int sum = 0;
+	int sum = 0, lo = 4450, hi = 2500;
 	int i, ret, sample;
 
 	for (i = 0; i < count; i++) {
@@ -190,10 +206,25 @@ static int gab_z1_sample_vbat(struct gab *adc_bat, int count, int *mv)
 			return ret;
 		if (sample < 2500 || sample > 4450)
 			return -ERANGE;
+		lo = min(lo, sample);
+		hi = max(hi, sample);
 		sum += sample;
 	}
-
+	adc_bat->spread_mv = hi - lo;
 	*mv = sum / count;
+	return 0;
+}
+
+static int gab_z1_init_rtc(struct device *dev, struct gab *adc_bat)
+{
+	if (of_property_read_bool(of_chosen, "z1,dummy-supply") ||
+	    of_property_match_string(dev->of_node, "nvmem-cell-names", "rtc-fg") < 0)
+		return 0;
+
+	adc_bat->rtc_fg = devm_nvmem_cell_get(dev, "rtc-fg");
+	if (IS_ERR(adc_bat->rtc_fg))
+		return dev_err_probe(dev, PTR_ERR(adc_bat->rtc_fg),
+				     "Failed to get Z1 RTC battery cell\n");
 	return 0;
 }
 
@@ -214,14 +245,26 @@ static int gab_z1_read_rtc_soc(struct gab *adc_bat)
 	return soc;
 }
 
+static int gab_z1_capacity(struct gab *adc_bat, int estimate)
+{
+	if (estimate < 0 || estimate > 100)
+		return -ENODATA;
+	if (READ_ONCE(adc_bat->status) == POWER_SUPPLY_STATUS_FULL)
+		return 100;
+	return min(estimate, 99);
+}
+
 static void gab_z1_save_rtc_soc(struct gab *adc_bat, int capacity, bool force)
 {
-	int retained = z1_battery_persist_soc(capacity, adc_bat->seed_reliable ||
-					   adc_bat->good_samples >= 3);
+	int retained;
 	u8 soc;
 	int ret;
 
-	if (!adc_bat->rtc_fg || retained < 0)
+	if (!adc_bat->rtc_fg)
+		return;
+	retained = z1_battery_persist_soc(gab_z1_capacity(adc_bat, capacity),
+					 adc_bat->seed_reliable || adc_bat->good_samples >= 3);
+	if (retained < 0)
 		return;
 	soc = retained;
 	if (!force && soc == adc_bat->rtc_soc)
@@ -240,6 +283,7 @@ static int gab_z1_oam_start(struct gab *adc_bat, int *vbat_mv, int *online)
 {
 	const struct z1_oam_profile *profile = &z1_oam_stock_profile;
 	const char *source = "boot-ocv";
+	bool agreed;
 	int batsns_mv, boot_mv = 0, initial_mv, ocv_mv, ocv_soc, seed_soc;
 	int rtc_soc;
 	int supplied, ret;
@@ -254,25 +298,33 @@ static int gab_z1_oam_start(struct gab *adc_bat, int *vbat_mv, int *online)
 
 	ret = iio_read_channel_processed(adc_bat->boot_ocv, &boot_mv);
 	ocv_mv = ret < 0 ? -1 : z1_battery_boot_ocv_mv(boot_mv, supplied > 0);
-	if (ocv_mv < 0) {
-		/* Invalid/stale hardware data must not block RTC recovery. */
-		initial_mv = batsns_mv;
-		source = "batsns";
-	} else {
+	adc_bat->sleep_gauge.last_latch = ret < 0 ? 0 : boot_mv;
+	ocv_soc = 100 - z1_oam_by_voltage(profile, batsns_mv, false);
+	agreed = adc_bat->spread_mv <= 40 &&
+		z1_seed_agrees(ocv_mv, batsns_mv,
+			   100 - z1_oam_by_voltage(profile, ocv_mv, false), ocv_soc);
+	if (agreed) {
 		initial_mv = ocv_mv;
 		source = supplied ? "boot-ocv-corrected" : "boot-ocv";
+	} else {
+		initial_mv = batsns_mv;
+		source = "batsns";
 	}
 
-	ocv_soc = 100 - z1_oam_by_voltage(profile, initial_mv, false);
 	rtc_soc = gab_z1_read_rtc_soc(adc_bat);
 	if (rtc_soc < 0 && rtc_soc != -ENODATA)
 		dev_warn_ratelimited(&adc_bat->psy->dev,
 				     "Z1 RTC battery state unavailable: %d\n", rtc_soc);
 	adc_bat->rtc_soc = rtc_soc;
+	ocv_soc = 100 - z1_oam_by_voltage(profile, initial_mv, false);
 	seed_soc = z1_battery_seed_soc(ocv_soc, rtc_soc, batsns_mv, supplied > 0,
-				    ocv_mv, adc_bat->boot_mode);
-	adc_bat->seed_reliable = ocv_mv >= 0 ||
-		(z1_battery_rtc_valid(rtc_soc) && seed_soc == rtc_soc);
+				    agreed ? ocv_mv : -1, adc_bat->boot_mode);
+	if (!supplied && ocv_mv >= 3630 && ocv_mv <= 4200 &&
+	    abs(100 - z1_oam_by_voltage(profile, ocv_mv, false) - seed_soc) >= 20)
+		adc_bat->check.boot_mv = ocv_mv;
+	adc_bat->seed_reliable = adc_bat->spread_mv <= 40 &&
+		((agreed && !supplied) ||
+		 (z1_battery_rtc_valid(rtc_soc) && seed_soc == rtc_soc));
 	if (!z1_oam_init_soc(&adc_bat->oam, profile, initial_mv, seed_soc))
 		return -EINVAL;
 
@@ -317,6 +369,29 @@ static void gab_z1_report_sweep(struct gab *adc_bat, int error, u64 now)
 	adc_bat->oam_has_sample = true;
 }
 
+static void gab_reconcile_sleep(struct gab *bat, int mv, bool online)
+{
+	unsigned int slept = bat->asleep_s;
+	int latch = 0, ref, soc;
+
+	bat->asleep_s = 0;
+	if (!slept && !online)
+		return;
+	if (slept && !online && iio_read_channel_processed(bat->boot_ocv, &latch) < 0)
+		latch = 0;
+	ref = z1_sleep_anchor(&bat->sleep_gauge, slept, latch, mv, bat->spread_mv, online);
+	if (!ref || bat->ui.low_confirmed || bat->ui.recovery_limited)
+		return;
+	soc = 100 - z1_oam_by_voltage(&z1_oam_stock_profile, ref, false);
+	if (soc >= bat->ui.capacity || soc >= 100 - bat->oam.d5)
+		return;
+	if (z1_oam_init_soc(&bat->oam, &z1_oam_stock_profile, ref, soc)) {
+		bat->check.smoothing = true;
+		dev_info(&bat->psy->dev, "[z1soc] sleep ref=%d UI=%d target=%d\n",
+			 ref, bat->ui.capacity, soc);
+	}
+}
+
 static void gab_z1_oam_work(struct work_struct *work)
 {
 	struct gab *adc_bat = container_of(to_delayed_work(work), struct gab,
@@ -324,13 +399,16 @@ static void gab_z1_oam_work(struct work_struct *work)
 	u64 now = ktime_get_boottime_seconds();
 	u64 elapsed = now - adc_bat->oam_sample_s;
 	bool initialized = adc_bat->oam.initialized;
+	bool charge_ok = false;
 	int capacity, ret, mv, supplied;
 
 	if (READ_ONCE(adc_bat->stopping))
 		return;
 	adc_bat->oam_sample_s = now;
-	if (initialized && elapsed > Z1_OAM_MAX_ELAPSED_S)
+	if (initialized && elapsed > Z1_OAM_MAX_ELAPSED_S) {
 		z1_battery_ui_sample_failed(&adc_bat->ui);
+		adc_bat->check = (struct z1_soc_check){};
+	}
 	if (!initialized) {
 		ret = gab_z1_oam_start(adc_bat, &mv, &supplied);
 	} else {
@@ -340,15 +418,84 @@ static void gab_z1_oam_work(struct work_struct *work)
 			if (supplied < 0)
 				ret = supplied;
 		}
-		if (!ret && elapsed <= Z1_OAM_MAX_ELAPSED_S)
-			z1_oam_update(&adc_bat->oam, &z1_oam_stock_profile, mv, elapsed);
+		if (!ret && elapsed <= Z1_OAM_MAX_ELAPSED_S) {
+			int oam_mv = mv;
+
+			if (supplied > 0) {
+				struct power_supply *usb = power_supply_get_by_name("usb");
+				union power_supply_propval ocv_val;
+
+				if (usb) {
+					charge_ok = !power_supply_get_property(usb,
+							POWER_SUPPLY_PROP_STATUS, &ocv_val) &&
+						ocv_val.intval == POWER_SUPPLY_STATUS_CHARGING &&
+						!power_supply_get_property(usb,
+							POWER_SUPPLY_PROP_HEALTH, &ocv_val) &&
+						ocv_val.intval == POWER_SUPPLY_HEALTH_GOOD;
+					if (charge_ok && !power_supply_get_property(usb,
+							POWER_SUPPLY_PROP_VOLTAGE_OCV,
+							&ocv_val) &&
+					    ocv_val.intval >= 2500000 &&
+					    ocv_val.intval <= 4450000)
+						oam_mv = ocv_val.intval / 1000;
+					power_supply_put(usb);
+				}
+			}
+			z1_oam_update(&adc_bat->oam, &z1_oam_stock_profile, oam_mv, elapsed);
+			gab_reconcile_sleep(adc_bat, mv, supplied > 0);
+			if (supplied)
+				adc_bat->check.boot_mv = 0;
+			if (elapsed < 8 || elapsed > 15 || now > 180)
+				adc_bat->check.count = 0;
+			if (now <= 180 && !supplied && elapsed >= 8 && elapsed <= 15 &&
+			    !adc_bat->ui.low_confirmed && !adc_bat->ui.recovery_limited) {
+				int ref = z1_check_offline(&adc_bat->check, mv,
+							   adc_bat->ui.capacity);
+
+				if (ref) {
+					int soc = 100 - z1_oam_by_voltage(&z1_oam_stock_profile,
+									 ref, false);
+
+					adc_bat->check.smoothing = z1_oam_init_soc(&adc_bat->oam,
+								&z1_oam_stock_profile, ref, soc);
+					dev_info(&adc_bat->psy->dev,
+						 "[z1soc] offline UI=%d target=%d low=%d high=%d\n",
+						 adc_bat->ui.capacity, soc, adc_bat->check.lo,
+						 adc_bat->check.hi);
+				}
+			}
+			if (charge_ok && now >= 150) {
+				u64 seq = 0;
+				int uv = z1_charger_get_relaxed_ocv_uv(&seq);
+
+				if (uv >= 3600000 && uv <= 4200000 &&
+				    seq != adc_bat->last_relaxed_seq) {
+					int ref = uv / 1000;
+					int soc = 100 - z1_oam_by_voltage(&z1_oam_stock_profile,
+									 ref, false);
+
+					adc_bat->last_relaxed_seq = seq;
+					if (abs(soc - adc_bat->ui.capacity) >= 8 &&
+					    !adc_bat->ui.low_confirmed && !adc_bat->ui.recovery_limited) {
+						adc_bat->check.smoothing = z1_oam_init_soc(&adc_bat->oam,
+								&z1_oam_stock_profile, ref, soc);
+						dev_info(&adc_bat->psy->dev,
+							 "[z1soc] paused UI=%d target=%d mv=%d\n",
+							 adc_bat->ui.capacity, soc, ref);
+					}
+				}
+			}
+		}
 	}
 
 	if (!ret && supplied < 0)
 		ret = supplied;
 	if (ret) {
+		adc_bat->sleep_gauge = (struct z1_sleep_gauge){};
+		adc_bat->asleep_s = 0;
 		adc_bat->good_samples = 0;
 		z1_battery_ui_sample_failed(&adc_bat->ui);
+		adc_bat->check = (struct z1_soc_check){};
 	} else {
 		if (adc_bat->good_samples < 3)
 			adc_bat->good_samples++;
@@ -356,9 +503,9 @@ static void gab_z1_oam_work(struct work_struct *work)
 			bool was_low = adc_bat->ui.low_confirmed;
 			bool was_zero = adc_bat->ui.zero_confirmed;
 
-			capacity = z1_battery_ui_update(&adc_bat->ui,
-						       100 - adc_bat->oam.d5, mv,
-						       supplied > 0);
+			capacity = z1_supply_step(&adc_bat->check, &adc_bat->ui,
+						  100 - adc_bat->oam.d5, mv,
+						  supplied > 0, charge_ok);
 			if (was_low != adc_bat->ui.low_confirmed ||
 			    was_zero != adc_bat->ui.zero_confirmed)
 				dev_info(&adc_bat->psy->dev,
@@ -376,8 +523,10 @@ static void gab_z1_oam_work(struct work_struct *work)
 	}
 	gab_z1_report_sweep(adc_bat, ret, ktime_get_boottime_seconds());
 
-	if (!READ_ONCE(adc_bat->stopping))
+	if (!READ_ONCE(adc_bat->stopping)) {
+		schedule_delayed_work(&adc_bat->bat_work, 0);
 		schedule_delayed_work(&adc_bat->oam_work, Z1_OAM_SWEEP_SECONDS * HZ);
+	}
 }
 
 static void gab_z1_flush(struct gab *adc_bat)
@@ -420,39 +569,44 @@ static int gab_get_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		val->intval = adc_bat->status;
+		val->intval = READ_ONCE(adc_bat->status);
+		return 0;
+	case POWER_SUPPLY_PROP_HEALTH:
+		if (!adc_bat->use_oam)
+			return -EINVAL;
+		val->intval = READ_ONCE(adc_bat->health);
+		/* Pie healthd lacks the Over current string. Report a failure
+		 * here; usb/health and charge_diag retain the precise cause. */
+		if (val->intval == POWER_SUPPLY_HEALTH_OVERCURRENT)
+			val->intval = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
 		return 0;
 	case POWER_SUPPLY_PROP_PRESENT:
-		/* Battery is always present: the pack is soldered, and the
-		 * health HAL (BatteryMonitor) treats a missing present file
-		 * as batteryPresent=false. */
-		val->intval = 1;
+		val->intval = !adc_bat->use_oam ||
+			READ_ONCE(adc_bat->health) != POWER_SUPPLY_HEALTH_NO_BATTERY;
 		return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		return gab_read_channel(adc_bat, GAB_VOLTAGE, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		if (adc_bat->use_oam)
+			return -ENODATA;
 		return gab_read_channel(adc_bat, GAB_CURRENT, &val->intval);
 	case POWER_SUPPLY_PROP_POWER_NOW:
 		return gab_read_channel(adc_bat, GAB_POWER, &val->intval);
 	case POWER_SUPPLY_PROP_TEMP:
-		/*
-		 * TBC placeholder.  The BAT_TEMP AUXADC channel reports the
-		 * raw NTC divider voltage (board-measured 1337 mV); routed
-		 * through gab_read_channel it would surface as 1337000 --
-		 * microvolts, not the 0.1 degC the power_supply ABI demands,
-		 * and it made the Z1 charger's temperature gate reject
-		 * charging forever.  No calibrated NTC table exists for this
-		 * pack yet (vendor tables belong to other projects), so
-		 * report a sane fixed 25.0 degC until the pack is calibrated
-		 * on hardware (PLAN_20261102.md P3: two-point measurement).
-		 */
-		val->intval = 250;
+		val->intval = adc_bat->use_oam ? READ_ONCE(adc_bat->temp) : 250;
+		if (val->intval == INT_MIN)
+			return -ENODATA;
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		if (!adc_bat->design_uah)
+			return -ENODATA;
+		val->intval = adc_bat->design_uah;
 		return 0;
 	case POWER_SUPPLY_PROP_CAPACITY: {
 		int voltage_uv, pct;
 
 		if (adc_bat->use_oam) {
-			pct = READ_ONCE(adc_bat->last_capacity);
+			pct = gab_z1_capacity(adc_bat, READ_ONCE(adc_bat->last_capacity));
 			if (pct < 0)
 				return -ENODATA;
 			val->intval = pct;
@@ -476,6 +630,34 @@ static int gab_get_property(struct power_supply *psy,
 	}
 }
 
+static void gab_z1_update_charger(struct gab *adc_bat)
+{
+	struct power_supply *usb = power_supply_get_by_name("usb");
+	union power_supply_propval value;
+	int status = POWER_SUPPLY_STATUS_UNKNOWN;
+	int health = POWER_SUPPLY_HEALTH_UNKNOWN;
+	int temp = INT_MIN;
+
+	if (usb && usb != adc_bat->psy) {
+		if (!power_supply_get_property(usb, POWER_SUPPLY_PROP_STATUS, &value))
+			status = value.intval;
+		if (!power_supply_get_property(usb, POWER_SUPPLY_PROP_HEALTH, &value))
+			health = value.intval;
+		if (!power_supply_get_property(usb, POWER_SUPPLY_PROP_TEMP, &value))
+			temp = value.intval;
+	}
+	if (usb)
+		power_supply_put(usb);
+
+	if (status == adc_bat->status && health == adc_bat->health && temp == adc_bat->temp)
+		return;
+
+	WRITE_ONCE(adc_bat->status, status);
+	WRITE_ONCE(adc_bat->health, health);
+	WRITE_ONCE(adc_bat->temp, temp);
+	power_supply_changed(adc_bat->psy);
+}
+
 static void gab_work(struct work_struct *work)
 {
 	struct gab *adc_bat;
@@ -487,6 +669,10 @@ static void gab_work(struct work_struct *work)
 	adc_bat = container_of(delayed_work, struct gab, bat_work);
 	if (READ_ONCE(adc_bat->stopping))
 		return;
+	if (adc_bat->use_oam) {
+		gab_z1_update_charger(adc_bat);
+		return;
+	}
 	status = adc_bat->status;
 
 	ret = power_supply_am_i_supplied(adc_bat->psy);
@@ -494,16 +680,6 @@ static void gab_work(struct work_struct *work)
 		adc_bat->status = POWER_SUPPLY_STATUS_UNKNOWN;
 	} else if (!ret) {
 		adc_bat->status = POWER_SUPPLY_STATUS_DISCHARGING;
-	} else if (adc_bat->use_oam) {
-		struct power_supply *usb = power_supply_get_by_name("usb");
-		union power_supply_propval value;
-
-		adc_bat->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
-		if (usb) {
-			if (!power_supply_get_property(usb, POWER_SUPPLY_PROP_STATUS, &value))
-				adc_bat->status = value.intval;
-			power_supply_put(usb);
-		}
 	} else {
 		adc_bat->status = gab_charge_finished(adc_bat) ?
 			POWER_SUPPLY_STATUS_NOT_CHARGING : POWER_SUPPLY_STATUS_CHARGING;
@@ -567,7 +743,10 @@ static int gab_probe(struct platform_device *pdev)
 	psy_desc->name = dev_name(&pdev->dev);
 
 	/* bootup default values for the battery */
-	adc_bat->status = POWER_SUPPLY_STATUS_DISCHARGING;
+	adc_bat->use_oam = of_device_is_compatible(pdev->dev.of_node,
+						  "jbo,z1-adc-battery");
+	adc_bat->status = adc_bat->use_oam ? POWER_SUPPLY_STATUS_UNKNOWN :
+					    POWER_SUPPLY_STATUS_DISCHARGING;
 	psy_desc->type = POWER_SUPPLY_TYPE_BATTERY;
 	psy_desc->get_property = gab_get_property;
 	psy_desc->external_power_changed = gab_ext_power_changed;
@@ -578,7 +757,7 @@ static int gab_probe(struct platform_device *pdev)
 	 */
 	properties = devm_kcalloc(&pdev->dev,
 				  ARRAY_SIZE(gab_props) +
-				  ARRAY_SIZE(gab_chan_name) + 1,
+				  ARRAY_SIZE(gab_chan_name) + 2,
 				  sizeof(*properties),
 				  GFP_KERNEL);
 	if (!properties)
@@ -591,6 +770,8 @@ static int gab_probe(struct platform_device *pdev)
 	 * based on the channel supported by consumer device.
 	 */
 	for (chan = 0; chan < ARRAY_SIZE(gab_chan_name); chan++) {
+		if (adc_bat->use_oam && (chan == GAB_CURRENT || chan == GAB_TEMP))
+			continue;
 		adc_bat->channel[chan] = devm_iio_channel_get(&pdev->dev, gab_chan_name[chan]);
 		if (IS_ERR(adc_bat->channel[chan])) {
 			ret = PTR_ERR(adc_bat->channel[chan]);
@@ -615,11 +796,20 @@ static int gab_probe(struct platform_device *pdev)
 	if (!any)
 		return dev_err_probe(&pdev->dev, -ENODEV, "Failed to get any ADC channel\n");
 
-	adc_bat->use_oam = of_device_is_compatible(pdev->dev.of_node,
-						  "jbo,z1-adc-battery");
 	if (adc_bat->use_oam) {
-		struct device_node *chosen;
-		u32 mode;
+		struct device_node *pack;
+		u32 mode, design;
+
+		/* Pack label and OAM model Qmax are distinct quantities. */
+		pack = of_parse_phandle(pdev->dev.of_node, "monitored-battery", 0);
+		if (pack && !of_property_read_u32(pack, "charge-full-design-microamp-hours",
+						 &design) && design && design <= INT_MAX) {
+			adc_bat->design_uah = design;
+			properties[index++] = POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN;
+			dev_info(&pdev->dev, "Z1 pack design=%u uAh, OAM Qmax=%d mAh\n",
+				 design, Z1_OAM_QMAX_MAH);
+		}
+		of_node_put(pack);
 
 		if (!adc_bat->channel[GAB_VOLTAGE])
 			return dev_err_probe(&pdev->dev, -ENODEV,
@@ -628,20 +818,18 @@ static int gab_probe(struct platform_device *pdev)
 		if (IS_ERR(adc_bat->boot_ocv))
 			return dev_err_probe(&pdev->dev, PTR_ERR(adc_bat->boot_ocv),
 					     "Failed to get Z1 boot-OCV channel\n");
-		if (of_property_match_string(pdev->dev.of_node, "nvmem-cell-names",
-					     "rtc-fg") >= 0) {
-			adc_bat->rtc_fg = devm_nvmem_cell_get(&pdev->dev, "rtc-fg");
-			if (IS_ERR(adc_bat->rtc_fg))
-				return dev_err_probe(&pdev->dev, PTR_ERR(adc_bat->rtc_fg),
-						     "Failed to get Z1 RTC battery cell\n");
-		}
-		chosen = of_find_node_by_path("/chosen");
+		ret = gab_z1_init_rtc(&pdev->dev, adc_bat);
+		if (ret)
+			return ret;
 
 		adc_bat->boot_mode = -1;
-		if (!of_property_read_u32(chosen, "mediatek,boot-mode", &mode))
+		if (!of_property_read_u32(of_chosen, "mediatek,boot-mode", &mode))
 			adc_bat->boot_mode = mode;
-		of_node_put(chosen);
+		adc_bat->health = POWER_SUPPLY_HEALTH_UNKNOWN;
+		adc_bat->temp = INT_MIN;
 		adc_bat->last_capacity = -1;
+		properties[index++] = POWER_SUPPLY_PROP_HEALTH;
+		properties[index++] = POWER_SUPPLY_PROP_TEMP;
 		properties[index++] = POWER_SUPPLY_PROP_CAPACITY;
 	} else {
 		/*
@@ -742,12 +930,18 @@ static int __maybe_unused gab_suspend(struct device *dev)
 {
 	struct gab *adc_bat = dev_get_drvdata(dev);
 
-	cancel_delayed_work_sync(&adc_bat->bat_work);
 	if (adc_bat->use_oam) {
 		cancel_delayed_work_sync(&adc_bat->oam_work);
+		adc_bat->suspend_s = ktime_get_boottime_seconds();
 		z1_battery_ui_sample_failed(&adc_bat->ui);
+		adc_bat->check = (struct z1_soc_check){};
 	}
-	adc_bat->status = POWER_SUPPLY_STATUS_UNKNOWN;
+	cancel_delayed_work_sync(&adc_bat->bat_work);
+	WRITE_ONCE(adc_bat->status, POWER_SUPPLY_STATUS_UNKNOWN);
+	if (adc_bat->use_oam) {
+		WRITE_ONCE(adc_bat->health, POWER_SUPPLY_HEALTH_UNKNOWN);
+		WRITE_ONCE(adc_bat->temp, INT_MIN);
+	}
 	return 0;
 }
 
@@ -763,6 +957,9 @@ static int __maybe_unused gab_resume(struct device *dev)
 			      msecs_to_jiffies(JITTER_DEFAULT));
 	if (adc_bat->use_oam) {
 		adc_bat->oam_sample_s = ktime_get_boottime_seconds();
+		if (adc_bat->suspend_s && adc_bat->oam_sample_s > adc_bat->suspend_s)
+			adc_bat->asleep_s += adc_bat->oam_sample_s - adc_bat->suspend_s;
+		adc_bat->suspend_s = 0;
 		schedule_delayed_work(&adc_bat->oam_work, Z1_OAM_SWEEP_SECONDS * HZ);
 	}
 

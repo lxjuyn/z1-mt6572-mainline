@@ -7,8 +7,8 @@
 #define Z1_BOOT_OCV_CHARGER_OFFSET_MV 200
 
 /* ADC8 is a 15-bit PCHR wakeup latch, not a live terminal sample.
- * Apply the stock charger offset once. Never compare SOC against a loaded
- * BATSNS to reject this latch: hundreds of mV of boot sag are possible.
+ * Apply the stock charger offset once. Compare with a separate live
+ * sample before treating the latch as an initial gauge observation.
  */
 static inline int z1_battery_boot_ocv_mv(int raw_mv, bool supplied)
 {
@@ -23,6 +23,18 @@ static inline bool z1_battery_rtc_valid(int soc)
 {
 	/* Zero is also the RTC power-loss/cleared value. Preserve stock ABI. */
 	return soc >= 1 && soc <= 100;
+}
+
+/* Corroborate ADC8 against the stock profile at the live voltage.
+ * Rejecting a stale latch does not establish that the RTC is wrong.
+ */
+static inline bool z1_seed_agrees(int ocv_mv, int live_mv, int ocv_soc, int live_soc)
+{
+	int dv = ocv_mv - live_mv, delta = ocv_soc - live_soc;
+
+	return ocv_mv >= 3000 && ocv_mv <= 4350 &&
+		dv >= -90 && dv <= 90 && delta >= -30 && delta <= 30 &&
+		(ocv_soc != 100 || live_soc >= 90);
 }
 
 /*
@@ -41,8 +53,13 @@ static inline int z1_battery_seed_soc(int voltage_soc, int rtc_soc,
 	int delta = voltage_soc - rtc_soc;
 	int voltage_delta = batsns_mv - ocv_mv;
 
-	if (!z1_battery_rtc_valid(rtc_soc))
+	if (!z1_battery_rtc_valid(rtc_soc)) {
+		if (batsns_mv <= Z1_UI_ZERO_MV)
+			return 0;
+		if (batsns_mv <= Z1_UI_LOW_MV || (!voltage_soc && supplied))
+			return 1;
 		return voltage_soc;
+	}
 	if (boot_mode == 0 || boot_mode == 8 || boot_mode == 9)
 		return rtc_soc;
 	if (!supplied && ocv_mv >= 3000 && ocv_mv <= 4350 &&
