@@ -211,6 +211,7 @@ struct z1_session {
 	bool hot;
 	bool cold;
 	u8 oc_streak;
+	u8 hold_streak;
 };
 
 static int z1_ntc_decic(int mv)
@@ -290,7 +291,7 @@ static void z1_update_dynamic_cs(struct z1_session *session,
 
 	if (mode == Z1_DUMMY || Z1_LONGEVITY == mode || mode == Z1_STORAGE ||
 	    sample->batsns_mv < 3150 ||
-	    (target_mv > 0 && sample->batsns_mv >= target_mv - 40) ||
+	    (target_mv > 0 && sample->batsns_mv >= target_mv - 80) ||
 	    sample->temp_decic <= 120 || sample->temp_decic >= 350 ||
 	    sample->pmic_mc >= 48000 || sample->cpu_mc >= 55000 ||
 	    sample->vcdt_mv < 490) {
@@ -440,6 +441,7 @@ static enum z1_decision z1_policy_step(struct z1_session *session,
 		session->relaxing = false;
 		session->cc_active_ms = 0;
 		session->oc_streak = 0;
+		session->hold_streak = 0;
 	}
 	if (mode == Z1_DUMMY)
 		return Z1_IDLE;
@@ -483,9 +485,17 @@ static enum z1_decision z1_policy_step(struct z1_session *session,
 	}
 	z1_effective_limits(session, sample, mode, &target_mv, &cv_code);
 	(void)cv_code;
-	if ((!charging && !session->relaxing && mv >= target_mv) ||
-	    mv >= target_mv + 25)
+	if (!charging && !session->relaxing && mv >= target_mv) {
 		session->hold = true;
+		session->hold_streak = 0;
+	} else if (mv >= target_mv + 25) {
+		if (++session->hold_streak >= 3) {
+			session->hold = true;
+			session->hold_streak = 0;
+		}
+	} else {
+		session->hold_streak = 0;
+	}
 	if (session->hold) {
 		session->relaxing = false;
 		session->cc_active_ms = 0;

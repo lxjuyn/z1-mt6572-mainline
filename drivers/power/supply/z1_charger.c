@@ -1057,7 +1057,7 @@ static void z1_charger_sample(struct z1_charger *chg)
 		} else if (sample->isense_mv >= 2500) {
 			int i_ma = sample->quiet ? sample->avg_ma :
 				(sample->isense_mv - sample->batsns_mv) * 5;
-			int r_mohm = chg->session.confirmed_ir ? chg->session.confirmed_ir : 250;
+			int r_mohm = chg->session.confirmed_ir ? chg->session.confirmed_ir : 600;
 			int ocv_mv;
 
 			if (r_mohm < 150)

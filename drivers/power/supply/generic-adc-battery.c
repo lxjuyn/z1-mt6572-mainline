@@ -316,6 +316,14 @@ static int gab_z1_oam_start(struct gab *adc_bat, int *vbat_mv, int *online)
 		dev_warn_ratelimited(&adc_bat->psy->dev,
 				     "Z1 RTC battery state unavailable: %d\n", rtc_soc);
 	adc_bat->rtc_soc = rtc_soc;
+	if (!z1_battery_rtc_valid(rtc_soc) && !agreed &&
+	    batsns_mv >= 3250 && batsns_mv < 3650) {
+		/* Compensate boot-load sag on the high-IR cell when RTC was
+		 * cleared and the ADC8 wakeup latch is stale.
+		 */
+		initial_mv = batsns_mv + 220;
+		source = "batsns-boot-comp";
+	}
 	ocv_soc = 100 - z1_oam_by_voltage(profile, initial_mv, false);
 	seed_soc = z1_battery_seed_soc(ocv_soc, rtc_soc, batsns_mv, supplied > 0,
 				    agreed ? ocv_mv : -1, adc_bat->boot_mode);

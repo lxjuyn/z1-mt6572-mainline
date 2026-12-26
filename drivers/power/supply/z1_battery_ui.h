@@ -8,8 +8,8 @@
 #include <stdbool.h>
 #endif
 
-#define Z1_UI_LOW_MV		3450
-#define Z1_UI_ZERO_MV		3400
+#define Z1_UI_LOW_MV		3320
+#define Z1_UI_ZERO_MV		3220
 #define Z1_UI_DOWN_HOLD_SWEEPS	6
 #define Z1_UI_LOW_CONFIRM_SWEEPS	4 /* 4 observations span >=30s at 10s */
 
