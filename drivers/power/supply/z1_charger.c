@@ -418,25 +418,39 @@ static void z1_cpu_drop(struct z1_charger *chg)
 	z1_cpu_cap(chg, 598000);
 }
 
+static int z1_est_ocv_mv(const struct z1_sample *s, bool charging)
+{
+	int delta;
+
+	if (!charging || s->isense_mv <= s->batsns_mv)
+		return s->batsns_mv;
+	/* Measured battery+path resistance is ~700 mOhm (200 mOhm shunt:
+	 * I_mA = delta * 5, so ~600 mOhm IR drop = delta * 3 mV).
+	 */
+	delta = s->isense_mv - s->batsns_mv;
+	return s->batsns_mv - delta * 3;
+}
+
 static int z1_cpu_budget(struct z1_charger *chg, bool online, u64 now)
 {
 	const struct z1_sample *s = &chg->sample;
+	int ocv_mv = s->valid ? z1_est_ocv_mv(s, online && chg->charging) : 0;
 
 	if (now < chg->cap_until || chg->disable_pending || chg->last_error ||
 	    (chg->fault_latched && chg->fault_latched != Z1_FAULT_OC_PAUSE) ||
-	    (s->valid && s->batsns_mv < 3500))
+	    (s->valid && ocv_mv < 3500))
 		return 598000;
 	if ((chg->cap_until && now < chg->cap_until + 2) ||
 	    (chg->fault_latched == Z1_FAULT_OC_PAUSE && online) ||
-	    (s->valid && s->batsns_mv < 3620))
+	    (s->valid && ocv_mv < 3620))
 		return 806000;
 	if (online && chg->charging && chg->decision == Z1_CHARGE &&
-	    !chg->fault_latched && s->valid && s->batsns_mv >= 3680 &&
+	    !chg->fault_latched && s->valid && ocv_mv >= 3680 &&
 	    s->pmic_mc > 0 && s->pmic_mc < 50000 &&
 	    s->cpu_mc > 0 && s->cpu_mc < 58000)
 		return 1300000;
 	if (!online && !chg->fault_latched && chg->stable_ticks >= 3 &&
-	    s->valid && s->batsns_mv >= 3780 &&
+	    s->valid && ocv_mv >= 3780 &&
 	    s->pmic_mc > 0 && s->pmic_mc < 50000 &&
 	    s->cpu_mc > 0 && s->cpu_mc < 58000)
 		return 1300000;
