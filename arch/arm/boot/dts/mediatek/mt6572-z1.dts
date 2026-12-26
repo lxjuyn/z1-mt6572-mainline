@@ -34,7 +34,7 @@
 		 * console= wins /dev/console, so ttyS0 last gives the serial
 		 * port both the kernel log tail and the final console getty.
 		 */
-		bootargs = "console=ttyS0,921600n8 root=/dev/ram panic=10 loglevel=7 clk_ignore_unused regulator_ignore_unused pd_ignore_unused oops=panic sysrq_always_enabled rdinit=/init earlycon=mtk8250,0x11005000 androidboot.hardware=z1 androidboot.selinux=permissive firmware_class.path=/system/etc/firmware printk.devkmsg=on";
+		bootargs = "console=ttyS0,921600n8 root=/dev/ram panic=10 loglevel=7 clk_ignore_unused regulator_ignore_unused pd_ignore_unused oops=panic sysrq_always_enabled rdinit=/sbin/z1_charge_ui earlycon=mtk8250,0x11005000 androidboot.hardware=z1 androidboot.selinux=permissive firmware_class.path=/system/etc/firmware printk.devkmsg=on mtk_sd.z1_disable_emmc_hsq=1 z1_charger.mode=protect";
 		/*
 		 * Z1 LK relocates the MTK ROOTFS payload to 0x84100000.  Its
 		 * ATAG_INITRD2 handoff is not present at runtime, so provide the
@@ -88,7 +88,7 @@
 		 * body = 1,981,410 B = 0x1e3be2，故 end = 0x842e3be2。
 		 * 每次换 ramdisk 都必须重算这里，否则 initrd 会被截断。
 		 */
-		linux,initrd-end = <0x842e6000>;
+		linux,initrd-end = <0x842caf55>;
 
 		/* LK leaves OVL layer 2 scanning this 240x320 RGB565 surface. */
 		framebuffer0: framebuffer@bfd00000 {
@@ -325,6 +325,7 @@
 		speaker-enable-gpios = <&pio 140 GPIO_ACTIVE_HIGH>;
 		mediatek,platform = <&audsys>;
 		mediatek,audio-codec = <&codec>;
+		mediatek,accdet = <&accdet>;
 		status = "okay";
 	};
 
@@ -423,7 +424,7 @@
 
 &usb {
 	status = "okay";
-	dr_mode = "peripheral";  /* Z1 only acts as USB device (CDC-ACM gadget); never host */
+	dr_mode = "otg";  /* Dual-role: MTP/ADB gadget and USB host (OTG/DAC/storage) */
 	/*
 	 * USB peripheral mode requires proper PHY initialization.
 	 * The mt6572-usb2-phy driver performs HS slew-rate calibration
@@ -488,11 +489,27 @@
 	 */
 	z1_charger: usb-charger {
 		compatible = "z1,mt6323-charger";
+		z1,verified-baton1-10k-200mohm;
 		io-channels = <&mt6323_adc MT6323_AUXADC_VCDT>,
-			      <&mt6323_adc MT6323_AUXADC_BATSNS>;
-		io-channel-names = "vcdt", "batsns";
+			      <&mt6323_adc MT6323_AUXADC_BATSNS>,
+			      <&mt6323_adc MT6323_AUXADC_ISENSE>,
+			      <&mt6323_adc MT6323_AUXADC_BATON1>,
+			      <&mt6323_adc MT6323_AUXADC_BAT_TEMP>;
+		io-channel-names = "vcdt", "batsns", "isense", "baton1", "bat-temp";
 		interrupt-parent = <&pmic>;
 		interrupts = <10 IRQ_TYPE_LEVEL_HIGH>;	/* MT6323_IRQ_STATUS_CHRDET */
+		status = "okay";
+	};
+
+	accdet: accdet {
+		compatible = "mediatek,mt6323-accdet";
+		pinctrl-names = "default";
+		pinctrl-0 = <&accdet_eint_pins>;
+		interrupts-extended = <&pmic 18 IRQ_TYPE_LEVEL_HIGH>,
+				      <&pio 0 IRQ_TYPE_EDGE_BOTH>;
+		interrupt-names = "pmic", "eint";
+		io-channels = <&mt6323_adc MT6323_AUXADC_ACCDET>;
+		io-channel-names = "accdet";
 		status = "okay";
 	};
 };
@@ -620,8 +637,9 @@
 		     "mediatek,mt2701-mmc";
 	pinctrl-0 = <&mmc0_pins>;
 	pinctrl-names = "z1-validated";
-	bus-width = <1>;
-	max-frequency = <50000000>;
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	max-frequency = <52000000>;
 	no-sd;
 	no-sdio;
 	non-removable;
@@ -692,7 +710,14 @@
 
 		pins-cmd-dat {
 			pinmux = <MT6572_PIN_45_MC0_CMD__FUNC_MC0_CMD>,
-				 <MT6572_PIN_46_MC0_DAT0__FUNC_MC0_DAT0>;
+				 <MT6572_PIN_46_MC0_DAT0__FUNC_MC0_DAT0>,
+				 <MT6572_PIN_47_MC0_DAT1__FUNC_MC0_DAT1>,
+				 <MT6572_PIN_48_MC0_DAT2__FUNC_MC0_DAT2>,
+				 <MT6572_PIN_49_MC0_DAT3__FUNC_MC0_DAT3>,
+				 <MT6572_PIN_50_MC0_DAT4__FUNC_MC0_DAT4>,
+				 <MT6572_PIN_51_MC0_DAT5__FUNC_MC0_DAT5>,
+				 <MT6572_PIN_52_MC0_DAT6__FUNC_MC0_DAT6>,
+				 <MT6572_PIN_53_MC0_DAT7__FUNC_MC0_DAT7>;
 			input-enable;
 			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
 			/* Vendor eMMC setup uses 6 mA for CLK/CMD/DAT. */
@@ -710,6 +735,45 @@
 			bias-pull-up;
 		};
 	};
+
+	mmc1_pins: mmc1-pins {
+		pins-clk {
+			pinmux = <MT6572_PIN_91_MC1_CK__FUNC_MC1_CK>;
+			bias-pull-down;
+			drive-strength = <8>;
+		};
+
+		pins-cmd-dat {
+			pinmux = <MT6572_PIN_92_MC1_CMD__FUNC_MC1_CMD>,
+				 <MT6572_PIN_93_MC1_DAT0__FUNC_MC1_DAT0>,
+				 <MT6572_PIN_94_MC1_DAT1__FUNC_MC1_DAT1>,
+				 <MT6572_PIN_95_MC1_DAT2__FUNC_MC1_DAT2>,
+				 <MT6572_PIN_96_MC1_DAT3__FUNC_MC1_DAT3>;
+			input-enable;
+			bias-pull-up;
+			drive-strength = <8>;
+		};
+	};
+
+	accdet_eint_pins: accdet-eint-pins {
+		pins {
+			pinmux = <MT6572_PIN_135_BPI_BUS5__FUNC_EINT0>;
+			input-enable;
+			bias-disable;
+		};
+	};
+};
+
+&mmc1 {
+	pinctrl-0 = <&mmc1_pins>;
+	pinctrl-1 = <&mmc1_pins>;
+	pinctrl-names = "default", "state_uhs";
+	bus-width = <4>;
+	max-frequency = <50000000>;
+	cap-sd-highspeed;
+	vmmc-supply = <&mt6323_vmch_reg>;
+	vqmmc-supply = <&mt6323_vmc_reg>;
+	status = "disabled";
 };
 
 /*
@@ -862,7 +926,7 @@
  * /sys/class/leds/lcd-backlight path.
  */
 &mt6323_leds {
-	status = "okay";
+	status = "disabled";
 	/* ISINK0 is the LCD backlight channel on the Z1 board. */
 	isink0 {
 		reg = <0>;
@@ -870,6 +934,11 @@
 		linux,default-trigger = "backlight";
 		default-state = "on";
 	};
+};
+
+&pwm {
+	compatible = "z1,mt6572-lk-pwm1-backlight";
+	status = "okay";
 };
 
 /*

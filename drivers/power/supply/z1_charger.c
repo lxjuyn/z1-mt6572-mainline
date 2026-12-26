@@ -1162,7 +1162,20 @@ static void z1_charger_apply(struct z1_charger *chg, bool online)
 		(void)bat;
 		(void)sense;
 	}
-	if (chg->oc_stopped && chg->oc.candidate && chg->calibrated &&
+	if (chg->fault_latched == Z1_FAULT_BATTERY_OV && !chg->charging &&
+	    !chg->disable_pending && chg->mode == Z1_PROTECT && !chg->last_error) {
+		z1_charger_sample(chg);
+		if (chg->sample.valid && chg->sample.batsns_mv >= 2800 &&
+		    chg->sample.batsns_mv < 4000 && chg->sample.vcdt_mv < 630) {
+			chg->fault_latched &= ~Z1_FAULT_BATTERY_OV;
+			chg->session.cs_code = 14; /* 200 mA */
+			dev_info(chg->dev,
+				 "OV recovered at %d mV, resuming at 200 mA\n",
+				 chg->sample.batsns_mv);
+		} else {
+			goto stop;
+		}
+	} else if (chg->oc_stopped && chg->oc.candidate && chg->calibrated &&
 	    !chg->allow_2wire && chg->mode == Z1_PROTECT && !chg->last_error) {
 		struct z1_sample trip = chg->sample;
 
@@ -1252,11 +1265,18 @@ static void z1_charger_apply(struct z1_charger *chg, bool online)
 	/* Auto high-IR anti-OV-FAULT guard: taper early on high-resistance
 	 * packs/wires (>= 500 mOhm) while keeping low-IR packs unrestricted.
 	 */
-	if (chg->sample.valid && z1_effective_ir_mohm(chg) >= 500) {
-		if (chg->sample.batsns_mv >= 3950 && chg->session.cs_code < 14)
-			chg->session.cs_code = 14; /* 200 mA */
-		else if (chg->sample.batsns_mv >= 3800 && chg->session.cs_code < 13)
-			chg->session.cs_code = 13; /* 300 mA */
+	if (chg->sample.valid) {
+		int ir = z1_effective_ir_mohm(chg);
+
+		if (ir >= 800) {
+			if (chg->sample.batsns_mv >= 3750 && chg->session.cs_code < 14)
+				chg->session.cs_code = 14; /* 200 mA */
+		} else if (ir >= 500) {
+			if (chg->sample.batsns_mv >= 3900 && chg->session.cs_code < 14)
+				chg->session.cs_code = 14; /* 200 mA */
+			else if (chg->sample.batsns_mv >= 3750 && chg->session.cs_code < 13)
+				chg->session.cs_code = 13; /* 300 mA */
+		}
 	}
 	if (chg->oc.retried &&
 	    (chg->session.cs_code < 13 || chg->session.cs_code > 15))
