@@ -224,6 +224,9 @@ struct z1_charger {
 	struct cpufreq_policy *cpu_policy;
 	struct freq_qos_request cpu_req;
 	int cpu_cap, paused_mv;
+	int est_ir_mohm;
+	int pre_enable_mv;
+	bool step_ir_pending;
 	u64 cap_until, paused_at;
 	bool suspended;
 	bool stopping;			/* remove/shutdown: never enable again */
@@ -418,23 +421,30 @@ static void z1_cpu_drop(struct z1_charger *chg)
 	z1_cpu_cap(chg, 598000);
 }
 
-static int z1_est_ocv_mv(const struct z1_sample *s, bool charging)
+static int z1_effective_ir_mohm(const struct z1_charger *chg)
 {
-	int delta;
+	if (chg->session.confirmed_ir >= 100)
+		return clamp(chg->session.confirmed_ir, 120, 1200);
+	if (chg->est_ir_mohm >= 100)
+		return clamp(chg->est_ir_mohm, 120, 1200);
+	return 250;
+}
+
+static int z1_est_ocv_mv(const struct z1_charger *chg,
+			 const struct z1_sample *s, bool charging)
+{
+	int i_ma;
 
 	if (!charging || s->isense_mv <= s->batsns_mv)
 		return s->batsns_mv;
-	/* Measured battery+path resistance is ~700 mOhm (200 mOhm shunt:
-	 * I_mA = delta * 5, so ~600 mOhm IR drop = delta * 3 mV).
-	 */
-	delta = s->isense_mv - s->batsns_mv;
-	return s->batsns_mv - delta * 3;
+	i_ma = (s->isense_mv - s->batsns_mv) * 5;
+	return s->batsns_mv - (i_ma * z1_effective_ir_mohm(chg)) / 1000;
 }
 
 static int z1_cpu_budget(struct z1_charger *chg, bool online, u64 now)
 {
 	const struct z1_sample *s = &chg->sample;
-	int ocv_mv = s->valid ? z1_est_ocv_mv(s, online && chg->charging) : 0;
+	int ocv_mv = s->valid ? z1_est_ocv_mv(chg, s, online && chg->charging) : 0;
 
 	if (now < chg->cap_until || chg->disable_pending || chg->last_error ||
 	    (chg->fault_latched && chg->fault_latched != Z1_FAULT_OC_PAUSE) ||
@@ -1057,7 +1067,7 @@ static void z1_charger_sample(struct z1_charger *chg)
 		} else if (sample->isense_mv >= 2500) {
 			int i_ma = sample->quiet ? sample->avg_ma :
 				(sample->isense_mv - sample->batsns_mv) * 5;
-			int r_mohm = chg->session.confirmed_ir ? chg->session.confirmed_ir : 600;
+			int r_mohm = z1_effective_ir_mohm(chg);
 			int ocv_mv;
 
 			if (r_mohm < 150)
@@ -1104,6 +1114,8 @@ static void z1_charger_apply(struct z1_charger *chg, bool online)
 			return;
 		chg->off_checks = 0;
 		chg->oc.since = 0;
+		chg->step_ir_pending = false;
+		chg->est_ir_mohm = 0;
 		chg->session.ir_count = chg->session.confirmed_ir = 0;
 		chg->session.relaxing = false;
 		chg->session.cc_active_ms = 0;
@@ -1221,6 +1233,31 @@ static void z1_charger_apply(struct z1_charger *chg, bool online)
 		if (chg->trace_count < 5)
 			chg->trace_count++;
 	}
+	if (chg->charging && chg->step_ir_pending && chg->sample.valid &&
+	    chg->sample.isense_mv > chg->sample.batsns_mv) {
+		int i_ma = (chg->sample.isense_mv - chg->sample.batsns_mv) * 5;
+
+		if (i_ma >= 150) {
+			int dv = chg->sample.batsns_mv - chg->pre_enable_mv;
+
+			if (dv > 0) {
+				chg->est_ir_mohm = clamp(dv * 1000 / i_ma, 120, 1200);
+				dev_info(chg->dev,
+					 "auto-detected path IR=%d mOhm (dv=%d mV, i=%d mA)\n",
+					 chg->est_ir_mohm, dv, i_ma);
+			}
+			chg->step_ir_pending = false;
+		}
+	}
+	/* Auto high-IR anti-OV-FAULT guard: taper early on high-resistance
+	 * packs/wires (>= 500 mOhm) while keeping low-IR packs unrestricted.
+	 */
+	if (chg->sample.valid && z1_effective_ir_mohm(chg) >= 500) {
+		if (chg->sample.batsns_mv >= 3950 && chg->session.cs_code < 14)
+			chg->session.cs_code = 14; /* 200 mA */
+		else if (chg->sample.batsns_mv >= 3800 && chg->session.cs_code < 13)
+			chg->session.cs_code = 13; /* 300 mA */
+	}
 	if (chg->oc.retried &&
 	    (chg->session.cs_code < 13 || chg->session.cs_code > 15))
 		chg->session.cs_code = 13; /* 300 mA ceiling until confirmed detach */
@@ -1266,6 +1303,10 @@ static void z1_charger_apply(struct z1_charger *chg, bool online)
 		goto stop;
 	}
 	if (!chg->charging) {
+		if (chg->sample.valid) {
+			chg->pre_enable_mv = chg->sample.batsns_mv;
+			chg->step_ir_pending = true;
+		}
 		chg->disable_pending = true;
 		ret = z1_charger_enable(chg);
 		if (ret)
@@ -1624,7 +1665,7 @@ static ssize_t charge_diag_show(struct device *dev, struct device_attribute *att
 	profile = &z1_profiles[chg->mode];
 	z1_effective_limits(&chg->session, sample, chg->mode, &target_mv, &cv_code);
 	length = sysfs_emit(buf,
-		"mode=%s calibrated=%d online=%d charging=%d pending=%d faults=%#x error=%d last_policy=%s target_mv=%d cv_code=%d valid=%d batsns_mv=%d isense_mv=%d vcdt_mv=%d baton1_mv=%d bat_temp_mv=%d pmic_mc=%d cpu_mc=%d charge_ms=%llu cv_ms=%llu max_wdt_gap_ms=%llu dc_ir_mohm=%d esr_grade=%s two_wire=%d cs_code=%d cpu_budget_khz=%d ir_confirmed_mohm=%d ir_windows=%d trim_ok=%d trim_ma=%d oc_candidate=%d oc_quiet_ms=%llu oc_retry_used=%d\n",
+		"mode=%s calibrated=%d online=%d charging=%d pending=%d faults=%#x error=%d last_policy=%s target_mv=%d cv_code=%d valid=%d batsns_mv=%d isense_mv=%d vcdt_mv=%d baton1_mv=%d bat_temp_mv=%d pmic_mc=%d cpu_mc=%d charge_ms=%llu cv_ms=%llu max_wdt_gap_ms=%llu dc_ir_mohm=%d esr_grade=%s two_wire=%d cs_code=%d cpu_budget_khz=%d ir_confirmed_mohm=%d ir_windows=%d trim_ok=%d trim_ma=%d oc_candidate=%d oc_quiet_ms=%llu oc_retry_used=%d est_ir_mohm=%d\n",
 		profile->name, chg->calibrated, chg->online, chg->charging,
 		chg->disable_pending, chg->fault_latched, chg->last_error,
 		reasons[chg->decision], target_mv, cv_code,
@@ -1637,7 +1678,8 @@ static ssize_t charge_diag_show(struct device *dev, struct device_attribute *att
 		sample->quiet, sample->avg_ma,
 		chg->oc.candidate && chg->fault_latched == Z1_FAULT_OC_PAUSE,
 		chg->oc.candidate && chg->fault_latched == Z1_FAULT_OC_PAUSE &&
-		chg->oc.since ? chg->oc.last - chg->oc.since : 0ULL, chg->oc.retried);
+		chg->oc.since ? chg->oc.last - chg->oc.since : 0ULL, chg->oc.retried,
+		z1_effective_ir_mohm(chg));
 	mutex_unlock(&chg->lock);
 	return length;
 }
