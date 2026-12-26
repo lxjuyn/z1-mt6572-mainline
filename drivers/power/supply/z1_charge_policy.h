@@ -291,7 +291,7 @@ static void z1_update_dynamic_cs(struct z1_session *session,
 
 	if (mode == Z1_DUMMY || Z1_LONGEVITY == mode || mode == Z1_STORAGE ||
 	    sample->batsns_mv < 3150 ||
-	    (target_mv > 0 && sample->batsns_mv >= target_mv - 80) ||
+	    (target_mv > 0 && sample->batsns_mv >= target_mv - 60) ||
 	    sample->temp_decic <= 120 || sample->temp_decic >= 350 ||
 	    sample->pmic_mc >= 48000 || sample->cpu_mc >= 55000 ||
 	    sample->vcdt_mv < 490) {
@@ -334,15 +334,18 @@ static void z1_update_dynamic_cs(struct z1_session *session,
 			cur++;
 			session->cs_high_count = 0;
 		}
-	} else if (current_ma < -100 && cur > 10 && sample->vcdt_mv >= 500) {
+	} else if (current_ma < -100 && cur > 10 && sample->vcdt_mv >= 500 &&
+		   !(target_mv > 0 && sample->batsns_mv >= target_mv - 200)) {
 		cur = cur >= 12 ? cur - 2 : 10;
 		session->cs_low_count = 0;
 		session->cs_high_count = 0;
-	} else if (current_ma < 0 && cur > 10 && sample->vcdt_mv >= 500) {
+	} else if (current_ma < 0 && cur > 10 && sample->vcdt_mv >= 500 &&
+		   !(target_mv > 0 && sample->batsns_mv >= target_mv - 200)) {
 		cur--;
 		session->cs_low_count = 0;
 		session->cs_high_count = 0;
-	} else if (current_ma < 350 && cur > 10 && sample->vcdt_mv >= 500) {
+	} else if (current_ma < 350 && cur > 10 && sample->vcdt_mv >= 500 &&
+		   !(target_mv > 0 && sample->batsns_mv >= target_mv - 200)) {
 		session->cs_high_count = 0;
 		if (++session->cs_low_count >= 3) {
 			cur--;
