@@ -7,6 +7,9 @@
 
 #include <linux/of.h>
 #include <linux/bitfield.h>
+#include <linux/extcon-provider.h>
+#include "../../../drivers/extcon/extcon.h"
+#include <linux/gpio/consumer.h>
 #include <linux/input.h>
 #include <linux/kthread.h>
 #include <linux/io.h>
@@ -117,10 +120,23 @@ struct mt6323_accdet {
 	int jack_type;
 	int btn_type;
 	bool powered;
+	bool has_eint;
+	struct gpio_desc *eint_gpio;
+	struct delayed_work eint_work;
+	struct extcon_dev *extcon;
 	struct delayed_work shutdown_work;
 	struct delayed_work key_work;
 	struct iio_channel *adc;
 };
+
+static const unsigned int mt6323_accdet_extcon_cables[] = {
+	EXTCON_JACK_HEADPHONE,
+	EXTCON_JACK_MICROPHONE,
+	EXTCON_MECHANICAL,
+	EXTCON_NONE,
+};
+
+#define ACCDET_EINT_DEBOUNCE_MS		60
 
 static int mt6323_accdet_get_jack_type(struct mt6323_accdet *accdet,
                                        enum mt6323_accdet_jack_type *jack) {
@@ -173,12 +189,24 @@ static int mt6323_accdet_get_btn_type(struct mt6323_accdet *accdet)
 
 static void mt6323_accdet_jack_report(struct mt6323_accdet *accdet)
 {
+	bool hp = (accdet->jack_type & SND_JACK_HEADPHONE) != 0;
+	bool mic = (accdet->jack_type & SND_JACK_MICROPHONE) != 0;
+
+	if (accdet->extcon) {
+		extcon_set_state_sync(accdet->extcon, EXTCON_JACK_HEADPHONE, hp);
+		extcon_set_state_sync(accdet->extcon, EXTCON_JACK_MICROPHONE, mic);
+		extcon_set_state_sync(accdet->extcon, EXTCON_MECHANICAL, hp || mic);
+	}
+
 	if (!accdet->jack)
 		return;
 
 	snd_soc_jack_report(accdet->jack, accdet->jack_type | accdet->btn_type,
 	                    MT6323_ACCDET_JACK_MASK);
 }
+
+static void mt6323_accdet_wake(struct mt6323_accdet *accdet);
+static void mt6323_accdet_sync(struct mt6323_accdet *accdet);
 
 int mt6323_accdet_enable_jack_detect(struct snd_soc_component *component,
 				     struct snd_soc_jack *jack)
@@ -190,9 +218,16 @@ int mt6323_accdet_enable_jack_detect(struct snd_soc_component *component,
 	snd_jack_set_key(jack->jack, SND_JACK_BTN_1, KEY_VOLUMEDOWN);
 	snd_jack_set_key(jack->jack, SND_JACK_BTN_2, KEY_VOLUMEUP);
 
+	guard(mutex)(&accdet->lock);
 	accdet->jack = jack;
-
-	mt6323_accdet_jack_report(accdet);
+	if (accdet->eint_gpio) {
+		mod_delayed_work(system_wq, &accdet->eint_work,
+				 msecs_to_jiffies(ACCDET_EINT_DEBOUNCE_MS));
+		return 0;
+	}
+	if (!accdet->powered)
+		mt6323_accdet_wake(accdet);
+	mt6323_accdet_sync(accdet);
 
 	return 0;
 }
@@ -348,15 +383,73 @@ static void mt6323_accdet_shutdown_work(struct work_struct *work)
 
 	guard(mutex)(&accdet->lock);
 
+	if (!accdet->has_eint)
+		return;
+
 	/* Abort if already powered down, or a headset needs the buttons */
 	if (!accdet->powered || accdet->jack_type == SND_JACK_HEADSET)
 		return;
+
+	if (accdet->eint_gpio && gpiod_get_value_cansleep(accdet->eint_gpio) > 0) {
+		mt6323_accdet_disable(accdet);
+		return;
+	}
 
 	mt6323_accdet_sync(accdet);
 	if (accdet->jack_type == SND_JACK_HEADSET)
 		return;
 
 	mt6323_accdet_disable(accdet);
+}
+
+static void mt6323_accdet_eint_work(struct work_struct *work)
+{
+	struct mt6323_accdet *accdet =
+		container_of(work, struct mt6323_accdet, eint_work.work);
+	enum mt6323_accdet_jack_type jack = ACCDET_NO_DEVICE;
+	int plugged, new_type;
+
+	guard(mutex)(&accdet->lock);
+
+	if (!accdet->eint_gpio)
+		return;
+
+	plugged = gpiod_get_value_cansleep(accdet->eint_gpio);
+	if (plugged < 0)
+		return;
+
+	if (!plugged) {
+		if (accdet->jack_type || accdet->btn_type) {
+			accdet->jack_type = 0;
+			accdet->btn_type = 0;
+			mt6323_accdet_jack_report(accdet);
+		}
+		if (accdet->powered) {
+			cancel_delayed_work(&accdet->shutdown_work);
+			mt6323_accdet_disable(accdet);
+		}
+		return;
+	}
+
+	if (!accdet->powered)
+		mt6323_accdet_wake(accdet);
+
+	new_type = SND_JACK_HEADPHONE;
+	if (!mt6323_accdet_get_jack_type(accdet, &jack) && jack == ACCDET_HEADSET) {
+		new_type = SND_JACK_HEADSET;
+		cancel_delayed_work(&accdet->shutdown_work);
+		regmap_write(accdet->regmap, MT6323_ACCDET_CON6,
+			     ACCDET_CON6_DEBOUNCE_BUTTON);
+	} else {
+		mod_delayed_work(system_wq, &accdet->shutdown_work,
+				 msecs_to_jiffies(ACCDET_HEADPHONE_SHUTDOWN_MS));
+	}
+
+	if (accdet->jack_type != new_type) {
+		accdet->jack_type = new_type;
+		accdet->btn_type = 0;
+		mt6323_accdet_jack_report(accdet);
+	}
 }
 
 static int mt6323_accdet_init(struct mt6323_accdet *accdet) {
@@ -455,6 +548,12 @@ static irqreturn_t mt6323_accdet_eint_irq(int irq, void *data)
 {
 	struct mt6323_accdet *accdet = data;
 
+	if (accdet->eint_gpio) {
+		mod_delayed_work(system_wq, &accdet->eint_work,
+				 msecs_to_jiffies(ACCDET_EINT_DEBOUNCE_MS));
+		return IRQ_HANDLED;
+	}
+
 	guard(mutex)(&accdet->lock);
 
 	if (!accdet->powered)
@@ -495,6 +594,33 @@ static int mt6323_accdet_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = devm_delayed_work_autocancel(dev, &accdet->eint_work,
+					   mt6323_accdet_eint_work);
+	if (ret)
+		return ret;
+
+	accdet->eint_gpio = devm_gpiod_get_optional(dev, "eint", GPIOD_IN);
+	if (IS_ERR(accdet->eint_gpio)) {
+		dev_warn(dev, "failed to get eint-gpios (%pe), falling back to PMIC state\n",
+			 accdet->eint_gpio);
+		accdet->eint_gpio = NULL;
+	}
+
+	accdet->extcon = devm_extcon_dev_allocate(dev, mt6323_accdet_extcon_cables);
+	if (IS_ERR(accdet->extcon)) {
+		dev_warn(dev, "failed to allocate extcon (%pe)\n", accdet->extcon);
+		accdet->extcon = NULL;
+	} else {
+		ret = devm_extcon_dev_register(dev, accdet->extcon);
+		if (ret) {
+			dev_warn(dev, "failed to register extcon: %d\n", ret);
+			accdet->extcon = NULL;
+		} else {
+			/* Android 9 WiredAccessoryManager matches extcon name "h2w" */
+			accdet->extcon->name = "h2w";
+		}
+	}
+
 	accdet->adc = devm_iio_channel_get(dev, "accdet");
 	if (IS_ERR(accdet->adc)) {
 		ret = PTR_ERR(accdet->adc);
@@ -507,16 +633,21 @@ static int mt6323_accdet_probe(struct platform_device *pdev)
 		accdet->adc = NULL;
 	}
 
-	irq = platform_get_irq_byname(pdev, "eint");
-	if (irq < 0)
+	irq = platform_get_irq_byname_optional(pdev, "eint");
+	if (irq > 0) {
+		ret = devm_request_threaded_irq(&pdev->dev, irq,
+						NULL, mt6323_accdet_eint_irq,
+						IRQF_ONESHOT,
+						"accdet-eint", accdet);
+		if (ret)
+			return ret;
+		accdet->has_eint = true;
+	} else if (irq == -ENXIO || irq == -ENOENT) {
+		dev_info(dev, "no eint irq; using PMIC-internal ACCDET mode\n");
+		accdet->has_eint = false;
+	} else {
 		return dev_err_probe(dev, irq, "failed to get eint irq\n");
-
-	ret = devm_request_threaded_irq(&pdev->dev, irq,
-					NULL, mt6323_accdet_eint_irq,
-					IRQF_ONESHOT,
-					"accdet-eint", accdet);
-	if (ret)
-		return ret;
+	}
 
 	irq = platform_get_irq_byname(pdev, "pmic");
 	if (irq < 0)

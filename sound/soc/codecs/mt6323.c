@@ -58,7 +58,7 @@
  * Only the PGA bits may change; AUDTOP_CON5 low bits (0x0014) are bias.
  */
 #define AUDTOP_CON5_HP_GAIN_MASK 0x7700
-#define Z1_HP_GAIN_HEADSET       0x2200
+#define Z1_HP_GAIN_HEADSET       0x7700
 #define Z1_HP_GAIN_STOCK         0x5500
 #define Z1_HP_GAIN_BOOST         0x7700
 

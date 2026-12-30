@@ -517,6 +517,7 @@
 		compatible = "mediatek,mt6323-accdet";
 		pinctrl-names = "default";
 		pinctrl-0 = <&accdet_eint_pins>;
+		eint-gpios = <&pio 135 GPIO_ACTIVE_HIGH>;
 		interrupts-extended = <&pmic 18 IRQ_TYPE_LEVEL_HIGH>,
 				      <&pio 0 IRQ_TYPE_EDGE_BOTH>;
 		interrupt-names = "pmic", "eint";
@@ -765,6 +766,12 @@
 			bias-pull-up;
 			drive-strength = <8>;
 		};
+
+		pins-cd {
+			pinmux = <MT6572_PIN_24_LPD10__FUNC_GPIO24>;
+			input-enable;
+			bias-pull-up;
+		};
 	};
 
 	accdet_eint_pins: accdet-eint-pins {
@@ -783,9 +790,11 @@
 	bus-width = <4>;
 	max-frequency = <50000000>;
 	cap-sd-highspeed;
+	cd-gpios = <&pio 24 GPIO_ACTIVE_LOW>;
+	disable-wp;
 	vmmc-supply = <&mt6323_vmch_reg>;
 	vqmmc-supply = <&mt6323_vmc_reg>;
-	status = "disabled";
+	status = "okay";
 };
 
 /*
