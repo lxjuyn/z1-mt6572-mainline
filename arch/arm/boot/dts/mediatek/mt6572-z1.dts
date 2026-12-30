@@ -112,6 +112,18 @@
 		ranges;
 
 		/*
+		 * Stock Z1 keeps the first MiB out of the page allocator.
+		 * CONNSYS still addresses shared RAM at 0xf0080000 and the
+		 * ROMv1 patch at 0xf00e0000 in its own address space. Changing
+		 * the AP mapping below does not retarget firmware writes.
+		 * Protect the upper half of that MiB, including both windows.
+		 * Keep the ARM low memory mapping intact for early boot.
+		 */
+		connsys-firmware@80080000 {
+			reg = <0x80080000 0x80000>;
+		};
+
+		/*
 		 * CONN (WiFi/BT) carveout relocated from the original 0x80000000
 		 * (right at RAM base) up to 0xbe000000 so it no longer shadows the
 		 * low-RAM region the Z1 LK/preloader uses during early boot.
